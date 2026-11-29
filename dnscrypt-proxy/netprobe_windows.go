@@ -8,15 +8,14 @@ import (
 )
 
 func NetProbe(proxy *Proxy, address string, timeout int) error {
+	captivePortalHandler, err := ColdStart(proxy, len(address) > 0 && timeout != 0)
+	if err != nil {
+		dlog.Critical(err)
+	} else if captivePortalHandler != nil {
+		defer captivePortalHandler.Stop()
+	}
 	if len(address) <= 0 || timeout == 0 {
 		return nil
-	}
-	if captivePortalHandler, err := ColdStart(proxy); err == nil {
-		if captivePortalHandler != nil {
-			defer captivePortalHandler.Stop()
-		}
-	} else {
-		dlog.Critical(err)
 	}
 	remoteUDPAddrs, err := resolveNetprobeAddresses(address)
 	if err != nil {

@@ -21,6 +21,7 @@ func (handler localDoHHandler) ServeHTTP(writer http.ResponseWriter, request *ht
 	proxy := handler.proxy
 	if !proxy.clientsCountInc() {
 		dlog.Warnf("Too many incoming connections (max=%d)", proxy.maxClients)
+		writer.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	defer proxy.clientsCountDec()
@@ -35,17 +36,25 @@ func (handler localDoHHandler) ServeHTTP(writer http.ResponseWriter, request *ht
 	start := time.Now()
 	if request.Method == "POST" &&
 		request.Header.Get("Content-Type") == dataType {
-		packet, err = io.ReadAll(io.LimitReader(request.Body, int64(MaxDNSPacketSize)))
+		packet, err = io.ReadAll(io.LimitReader(request.Body, int64(MaxDNSPacketSize)+1))
 		if err != nil {
 			dlog.Warnf("No body in a local DoH query")
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(packet) > MaxDNSPacketSize {
+			dlog.Warnf("Oversized body in a local DoH query")
+			writer.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
 	} else if request.Method == "GET" && request.Header.Get("Accept") == dataType {
 		encodedPacket := request.URL.Query().Get("dns")
-		if len(encodedPacket) >= MinDNSPacketSize*4/3 && len(encodedPacket) <= MaxDNSPacketSize*4/3 {
+		if len(encodedPacket) >= base64.RawURLEncoding.EncodedLen(MinDNSPacketSize) &&
+			len(encodedPacket) <= base64.RawURLEncoding.EncodedLen(MaxDNSPacketSize) {
 			packet, err = base64.RawURLEncoding.DecodeString(encodedPacket)
 			if err != nil {
 				dlog.Warnf("Invalid base64 in a local DoH query")
+				writer.WriteHeader(http.StatusBadRequest)
 				return
 			}
 		}
@@ -59,6 +68,7 @@ func (handler localDoHHandler) ServeHTTP(writer http.ResponseWriter, request *ht
 	clientAddr, err := net.ResolveTCPAddr("tcp", request.RemoteAddr)
 	if err != nil {
 		dlog.Errorf("Unable to get the client address: [%v]", err)
+		writer.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 	xClientAddr := net.Addr(clientAddr)

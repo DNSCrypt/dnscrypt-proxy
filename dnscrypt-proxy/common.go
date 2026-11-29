@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -144,24 +145,38 @@ func StringStripSpaces(str string) string {
 }
 
 func TrimAndStripInlineComments(str string) string {
-	if idx := strings.LastIndexByte(str, '#'); idx >= 0 {
-		if idx == 0 || str[0] == '#' {
-			return ""
-		}
-		if prev := str[idx-1]; prev == ' ' || prev == '\t' {
-			str = str[:idx-1]
+	str = strings.TrimSpace(str)
+	if len(str) == 0 || str[0] == '#' {
+		return ""
+	}
+	for i := 1; i < len(str); i++ {
+		if str[i] == '#' && (str[i-1] == ' ' || str[i-1] == '\t') {
+			return strings.TrimSpace(str[:i])
 		}
 	}
-	return strings.TrimSpace(str)
+	return str
 }
 
 // ExtractHostAndPort parses a string containing a host and optional port.
 // If no port is present or cannot be parsed, the defaultPort is returned.
 func ExtractHostAndPort(str string, defaultPort int) (host string, port int) {
 	host, port = str, defaultPort
+	if net.ParseIP(str) != nil {
+		return host, port
+	}
 	if idx := strings.LastIndex(str, ":"); idx >= 0 && idx < len(str)-1 {
-		if portX, err := strconv.Atoi(str[idx+1:]); err == nil {
-			host, port = host[:idx], portX
+		portStr := str[idx+1:]
+		allDigits := true
+		for i := 0; i < len(portStr); i++ {
+			if !isDigit(portStr[i]) {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			if portX, err := strconv.Atoi(portStr); err == nil {
+				host, port = host[:idx], portX
+			}
 		}
 	}
 	return host, port
@@ -285,21 +300,43 @@ func ParseIPRule(line string, lineNo int) (cleanLine string, trailingStar bool, 
 		return "", false, fmt.Errorf("suspicious IP rule [%s] at line %d", line, 1+lineNo)
 	}
 
-	cleanLine = line
 	if trailingStar {
-		cleanLine = cleanLine[:len(cleanLine)-1]
-	}
-	if strings.HasSuffix(cleanLine, ":") || strings.HasSuffix(cleanLine, ".") {
-		cleanLine = cleanLine[:len(cleanLine)-1]
-	}
-	if len(cleanLine) == 0 {
-		return "", false, fmt.Errorf("empty IP rule at line %d", 1+lineNo)
-	}
-	if strings.Contains(cleanLine, "*") {
-		return "", false, fmt.Errorf("invalid rule: [%s] - wildcards can only be used as a suffix at line %d", line, 1+lineNo)
+		cleanLine = line[:len(line)-1]
+		if strings.HasSuffix(cleanLine, ":") || strings.HasSuffix(cleanLine, ".") {
+			cleanLine = cleanLine[:len(cleanLine)-1]
+		}
+		if len(cleanLine) == 0 {
+			return "", false, fmt.Errorf("empty IP rule at line %d", 1+lineNo)
+		}
+		if strings.Contains(cleanLine, "*") {
+			return "", false, fmt.Errorf("invalid rule: [%s] - wildcards can only be used as a suffix at line %d", line, 1+lineNo)
+		}
+		return strings.ToLower(cleanLine), true, nil
 	}
 
-	return strings.ToLower(cleanLine), trailingStar, nil
+	if strings.Contains(line, "*") {
+		return "", false, fmt.Errorf("invalid rule: [%s] - wildcards can only be used as a suffix at line %d", line, 1+lineNo)
+	}
+	addr, parseErr := netip.ParseAddr(line)
+	if parseErr != nil && len(line) > 1 {
+		trimmed := line[:len(line)-1]
+		switch line[len(line)-1] {
+		case '.':
+			if a, err := netip.ParseAddr(trimmed); err == nil && (a.Is4() || a.Is4In6()) {
+				addr, parseErr = a, nil
+			}
+		case ':':
+			if !strings.HasSuffix(trimmed, ":") {
+				if a, err := netip.ParseAddr(trimmed); err == nil && a.Is6() && !a.Is4In6() {
+					addr, parseErr = a, nil
+				}
+			}
+		}
+	}
+	if parseErr != nil || addr.Zone() != "" {
+		return "", false, fmt.Errorf("invalid IP rule [%s] at line %d", line, 1+lineNo)
+	}
+	return addr.Unmap().String(), false, nil
 }
 
 // ProcessConfigLines processes configuration file lines, calling the processor function for each non-empty line
@@ -314,6 +351,21 @@ func ProcessConfigLines(lines string, processor func(line string, lineNo int) er
 		}
 	}
 	return nil
+}
+
+// Wildcard rules only match up to a dot or colon, so "10.1.*" doesn't cover 10.10.0.1 but "10.*" does.
+func matchIPPrefixRule(prefixes *iradix.Tree[struct{}], ipStr string) (string, bool) {
+	for search := []byte(ipStr); len(search) > 0; {
+		match, _, found := prefixes.Root().LongestPrefix(search)
+		if !found {
+			return "", false
+		}
+		if len(match) == len(ipStr) || ipStr[len(match)] == '.' || ipStr[len(match)] == ':' {
+			return string(match) + "*", true
+		}
+		search = match[:len(match)-1]
+	}
+	return "", false
 }
 
 // LoadIPRules loads IP rules from text lines into three structures:

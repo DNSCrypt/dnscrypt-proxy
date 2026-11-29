@@ -144,3 +144,63 @@ func TestExtractClientIPStr(t *testing.T) {
 		})
 	}
 }
+
+func writeTestFile(t *testing.T, name, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestTrimAndStripInlineComments(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		{"example.com # issue #42", "example.com"},
+		{"example.com # see https://example.com/#frag", "example.com"},
+		{"  # comment #2", ""},
+		{"example.com#notacomment", "example.com#notacomment"},
+		{"  example.com\t# tab comment", "example.com"},
+	}
+	for _, tt := range tests {
+		if got := TrimAndStripInlineComments(tt.in); got != tt.want {
+			t.Errorf("TrimAndStripInlineComments(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestExtractHostAndPort(t *testing.T) {
+	tests := []struct {
+		in       string
+		wantHost string
+		wantPort int
+	}{
+		{"2606:4700:4700::1111", "2606:4700:4700::1111", 53},
+		// Ports aren't range checked here.
+		{"127.0.0.1:127304", "127.0.0.1", 127304},
+	}
+	for _, tt := range tests {
+		if host, port := ExtractHostAndPort(tt.in, 53); host != tt.wantHost || port != tt.wantPort {
+			t.Errorf("ExtractHostAndPort(%q) = (%q, %d), want (%q, %d)", tt.in, host, port, tt.wantHost, tt.wantPort)
+		}
+	}
+}
+
+func TestIsIPAndPort(t *testing.T) {
+	tests := []struct {
+		in      string
+		wantErr bool
+	}{
+		{"1.1.1.1:+53", true},
+		{"1.1.1.1:0", true},
+		{"2606:4700:4700::1111", true},
+		{"[2606:4700:4700::1111]:53", false},
+	}
+	for _, tt := range tests {
+		if err := isIPAndPort(tt.in); (err != nil) != tt.wantErr {
+			t.Errorf("isIPAndPort(%q) error = %v, want error: %v", tt.in, err, tt.wantErr)
+		}
+	}
+}

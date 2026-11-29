@@ -56,10 +56,18 @@ func configureLogging(proxy *Proxy, flags *ConfigFlags, config *Config) {
 
 	if config.UseSyslog {
 		dlog.UseSyslog(true)
-	} else if config.LogFile != nil {
-		dlog.UseLogFile(*config.LogFile)
+	} else if config.LogFile != nil && len(*config.LogFile) > 0 {
 		if !*flags.Child {
-			FileDescriptors = append(FileDescriptors, dlog.GetFileDescriptor())
+			dlog.UseLogFile(*config.LogFile)
+			fd := dlog.GetFileDescriptor()
+			if fd == nil {
+				if len(config.UserName) > 0 {
+					dlog.Fatalf("Unable to open log file [%s]", *config.LogFile)
+				}
+				dlog.Warnf("Unable to open log file [%s]; falling back to stderr", *config.LogFile)
+			} else {
+				FileDescriptors = append(FileDescriptors, fd)
+			}
 		} else {
 			dlog.SetFileDescriptor(os.NewFile(uintptr(InheritedDescriptorsBase+FileDescriptorNum), "logFile"))
 			FileDescriptorNum++
@@ -72,7 +80,7 @@ func configureLogging(proxy *Proxy, flags *ConfigFlags, config *Config) {
 }
 
 // configureXTransport - Configures the XTransport
-func configureXTransport(proxy *Proxy, config *Config) error {
+func configureXTransport(proxy *Proxy, config *Config, bootstrapDefined bool) error {
 	proxy.xTransport.tlsDisableSessionTickets = config.TLSDisableSessionTickets
 	proxy.xTransport.tlsPreferRSA = config.TLSPreferRSA
 	if config.DoHCertHashesOnConnect {
@@ -85,16 +93,16 @@ func configureXTransport(proxy *Proxy, config *Config) error {
 	if len(config.BootstrapResolvers) == 0 && len(config.BootstrapResolversLegacy) > 0 {
 		dlog.Warnf("fallback_resolvers was renamed to bootstrap_resolvers - Please update your configuration")
 		config.BootstrapResolvers = config.BootstrapResolversLegacy
+	} else if !bootstrapDefined {
+		config.BootstrapResolvers = []string{DefaultBootstrapResolver}
 	}
-	if len(config.BootstrapResolvers) > 0 {
-		for _, resolver := range config.BootstrapResolvers {
-			if err := isIPAndPort(resolver); err != nil {
-				return fmt.Errorf("Bootstrap resolver [%v]: %v", resolver, err)
-			}
+	proxy.xTransport.ignoreSystemDNS = config.IgnoreSystemDNS
+	for _, resolver := range config.BootstrapResolvers {
+		if err := isIPAndPort(resolver); err != nil {
+			return fmt.Errorf("Bootstrap resolver [%v]: %v", resolver, err)
 		}
-		proxy.xTransport.ignoreSystemDNS = config.IgnoreSystemDNS
 	}
-	proxy.xTransport.bootstrapResolvers = config.BootstrapResolvers
+	proxy.xTransport.bootstrapResolvers = append([]string(nil), config.BootstrapResolvers...)
 	proxy.xTransport.useIPv4 = config.SourceIPv4
 	proxy.xTransport.useIPv6 = config.SourceIPv6
 	proxy.xTransport.keepAlive = time.Duration(config.KeepAlive) * time.Second
@@ -112,7 +120,7 @@ func configureXTransport(proxy *Proxy, config *Config) error {
 			if err != nil {
 				dlog.Warnf("Unable to resolve HTTP proxy hostname [%s] using bootstrap resolvers: %v", httpProxyURL.Hostname(), err)
 			} else if len(ips) > 0 {
-				proxy.xTransport.saveCachedIPs(httpProxyURL.Hostname(), ips, ttl)
+				proxy.xTransport.saveCachedIPs(httpProxyURL.Hostname(), ips, resolverIPTTL(ttl))
 				dlog.Infof("Resolved HTTP proxy hostname [%s] to [%s] using bootstrap resolvers", httpProxyURL.Hostname(), ips[0])
 			}
 		}

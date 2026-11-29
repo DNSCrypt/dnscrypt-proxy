@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -153,7 +154,7 @@ func newConfig() Config {
 		SourceODoH:               false,
 		MaxClients:               250,
 		TimeoutLoadReduction:     0.75,
-		BootstrapResolvers:       []string{DefaultBootstrapResolver},
+		BootstrapResolvers:       nil,
 		IgnoreSystemDNS:          false,
 		LogMaxSize:               10,
 		LogMaxAge:                7,
@@ -364,6 +365,10 @@ func ConfigLoad(proxy *Proxy, flags *ConfigFlags) error {
 		os.Exit(0)
 	}
 
+	absConfigFile, err := filepath.Abs(foundConfigFile)
+	if err != nil {
+		absConfigFile = foundConfigFile
+	}
 	if err := cdFileDir(foundConfigFile); err != nil {
 		return err
 	}
@@ -391,7 +396,7 @@ func ConfigLoad(proxy *Proxy, flags *ConfigFlags) error {
 	configureServerParams(proxy, &config)
 
 	// Configure XTransport (may override mainProto if proxy is configured)
-	if err := configureXTransport(proxy, &config); err != nil {
+	if err := configureXTransport(proxy, &config, md.IsDefined("bootstrap_resolvers")); err != nil {
 		return err
 	}
 
@@ -473,7 +478,7 @@ func ConfigLoad(proxy *Proxy, flags *ConfigFlags) error {
 
 	// if 'userName' is set and we are the parent process drop privilege and exit
 	if len(proxy.userName) > 0 && !proxy.child {
-		proxy.dropPrivilege(proxy.userName, FileDescriptors)
+		proxy.dropPrivilege(proxy.userName, absConfigFile, FileDescriptors)
 		return errors.New(
 			"Dropping privileges is not supported on this operating system. Unset `user_name` in the configuration file",
 		)
@@ -484,7 +489,8 @@ func ConfigLoad(proxy *Proxy, flags *ConfigFlags) error {
 		if err := config.loadSources(proxy); err != nil {
 			return err
 		}
-		if len(proxy.registeredServers) == 0 {
+		if len(proxy.registeredServers) == 0 &&
+			!((*flags.List || *flags.ListAll) && *flags.IncludeRelays && len(proxy.registeredRelays) > 0) {
 			return errors.New("None of the servers listed in the server_names list were found in the configured sources.")
 		}
 	}
@@ -570,7 +576,7 @@ func (config *Config) printRegisteredServers(proxy *Proxy, jsonOutput bool, incl
 			var hostAddr string
 			hostAddr, port = ExtractHostAndPort(addrStr, port)
 			addrs := make([]string, 0)
-			if (registeredRelay.stamp.Proto == stamps.StampProtoTypeDoH || registeredRelay.stamp.Proto == stamps.StampProtoTypeODoHTarget) &&
+			if registeredRelay.stamp.Proto == stamps.StampProtoTypeODoHRelay &&
 				len(registeredRelay.stamp.ProviderName) > 0 {
 				providerName := registeredRelay.stamp.ProviderName
 				var host string
@@ -657,8 +663,8 @@ func (config *Config) loadSources(proxy *Proxy) error {
 			return err
 		}
 	}
-	for name, config := range config.StaticsConfig {
-		if stamp, err := stamps.NewServerStampFromString(config.Stamp); err == nil {
+	for name, staticConfig := range config.StaticsConfig {
+		if stamp, err := stamps.NewServerStampFromString(staticConfig.Stamp); err == nil {
 			if stamp.Proto == stamps.StampProtoTypeDNSCryptRelay || stamp.Proto == stamps.StampProtoTypeODoHRelay {
 				dlog.Debugf("Adding [%s] to the set of available static relays", name)
 				registeredServer := RegisteredServer{name: name, stamp: stamp, description: "static relay"}
@@ -682,6 +688,9 @@ func (config *Config) loadSources(proxy *Proxy) error {
 		stamp, err := stamps.NewServerStampFromString(staticConfig.Stamp)
 		if err != nil {
 			return fmt.Errorf("Stamp error for the static [%s] definition: [%v]", serverName, err)
+		}
+		if stamp.Proto == stamps.StampProtoTypeDNSCryptRelay || stamp.Proto == stamps.StampProtoTypeODoHRelay {
+			continue
 		}
 		proxy.registeredServers = append(proxy.registeredServers, RegisteredServer{name: serverName, stamp: stamp})
 	}
@@ -764,14 +773,26 @@ func cdLocal() {
 }
 
 func isIPAndPort(addrStr string) error {
-	host, port := ExtractHostAndPort(addrStr, -1)
-	if ip := ParseIP(host); ip == nil {
-		return fmt.Errorf("Host does not parse as IP '%s'", addrStr)
-	} else if port == -1 {
+	if net.ParseIP(addrStr) != nil {
 		return fmt.Errorf("Port missing '%s'", addrStr)
-	} else if _, err := strconv.ParseUint(strconv.Itoa(port), 10, 16); err != nil {
-		return fmt.Errorf("Port does not parse '%s' [%v]", addrStr, err)
-	} else if ip.To4() == nil {
+	}
+	idx := strings.LastIndex(addrStr, ":")
+	if idx < 0 || idx == len(addrStr)-1 {
+		if ip := ParseIP(addrStr); ip == nil {
+			return fmt.Errorf("Host does not parse as IP '%s'", addrStr)
+		}
+		return fmt.Errorf("Port missing '%s'", addrStr)
+	}
+	host, portStr := addrStr[:idx], addrStr[idx+1:]
+	ip := ParseIP(host)
+	if ip == nil {
+		return fmt.Errorf("Host does not parse as IP '%s'", addrStr)
+	}
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return fmt.Errorf("Port does not parse '%s'", addrStr)
+	}
+	if ip.To4() == nil {
 		// IPv6 address must use bracket notation to avoid ambiguity
 		if !strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]") {
 			return fmt.Errorf("IPv6 addresses must use bracket notation, e.g., [%s]:%d", ip.String(), port)

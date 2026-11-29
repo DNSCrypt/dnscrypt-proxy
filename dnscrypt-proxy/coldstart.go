@@ -97,6 +97,10 @@ func handleColdStartClient(clientPc *net.UDPConn, cancelChannel chan struct{}, i
 		return false
 	}
 	if err != nil {
+		if isUDPMessageTooLongError(err) {
+			dlog.Debugf("Dropping oversized cold-start UDP packet: %v", err)
+			return false
+		}
 		dlog.Warn(err)
 		return true
 	}
@@ -149,7 +153,7 @@ func addColdStartListener(
 	return nil
 }
 
-func ColdStart(proxy *Proxy) (*CaptivePortalHandler, error) {
+func loadCaptivePortalMap(proxy *Proxy) (*CaptivePortalMap, error) {
 	if len(proxy.captivePortalMapFile) == 0 {
 		return nil, nil
 	}
@@ -175,7 +179,7 @@ func ColdStart(proxy *Proxy) (*CaptivePortalHandler, error) {
 		if err != nil {
 			continue
 		}
-		if strings.Contains(ipsStr, "*") {
+		if strings.Contains(name, "*") {
 			return nil, fmt.Errorf(
 				"A captive portal rule must use an exact host name at line %d",
 				1+lineNo,
@@ -195,13 +199,21 @@ func ColdStart(proxy *Proxy) (*CaptivePortalHandler, error) {
 		}
 		ipsMap[name] = ips
 	}
-	listenAddrStrs := proxy.listenAddresses
+	proxy.captivePortalMap = &ipsMap
+	return &ipsMap, nil
+}
+
+func ColdStart(proxy *Proxy, startListeners bool) (*CaptivePortalHandler, error) {
+	ipsMap, err := loadCaptivePortalMap(proxy)
+	if err != nil || ipsMap == nil || !startListeners || proxy.child {
+		return nil, err
+	}
 	captivePortalHandler := CaptivePortalHandler{
 		cancelChannel: make(chan struct{}),
 	}
 	ok := false
-	for _, listenAddrStr := range listenAddrStrs {
-		err = addColdStartListener(&ipsMap, listenAddrStr, &captivePortalHandler)
+	for _, listenAddrStr := range proxy.listenAddresses {
+		err = addColdStartListener(ipsMap, listenAddrStr, &captivePortalHandler)
 		if err == nil {
 			ok = true
 		}
@@ -209,6 +221,5 @@ func ColdStart(proxy *Proxy) (*CaptivePortalHandler, error) {
 	if ok {
 		err = nil
 	}
-	proxy.captivePortalMap = &ipsMap
 	return &captivePortalHandler, err
 }
