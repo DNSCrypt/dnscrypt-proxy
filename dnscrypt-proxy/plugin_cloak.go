@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +24,8 @@ type CloakedName struct {
 	ipv6        []net.IP
 	lastUpdate4 *time.Time
 	lastUpdate6 *time.Time
+	ttl4        uint32
+	ttl6        uint32
 	lineNo      int
 	isIP        bool
 	PTR         []string
@@ -112,12 +116,20 @@ func (plugin *PluginCloak) loadRules(lines string, patternMatcher *PatternMatche
 			}
 			cloakedName.isIP = true
 		} else {
-			cloakedName.target = strings.ToLower(target)
+			if normalizedTarget, err := NormalizeQName(target); err == nil {
+				cloakedName.target = normalizedTarget
+			} else {
+				cloakedName.target = strings.TrimSuffix(strings.ToLower(target), ".")
+			}
 		}
 		cloakedName.lineNo = lineNo + 1
 		cloakedNames[line] = cloakedName
 
-		if !plugin.createPTR || strings.Contains(line, "*") || !cloakedName.isIP {
+		if !plugin.createPTR || ip == nil || strings.Contains(line, "*") || isGlobCandidate(line) {
+			continue
+		}
+		ptrFQDN := ptrNameToFQDN(line)
+		if len(ptrFQDN) == 0 {
 			continue
 		}
 
@@ -143,14 +155,16 @@ func (plugin *PluginCloak) loadRules(lines string, patternMatcher *PatternMatche
 			ptrCloakedName = &CloakedName{}
 		}
 		ptrCloakedName.isIP = true
-		ptrCloakedName.PTR = append((*ptrCloakedName).PTR, ptrNameToFQDN(line))
+		ptrCloakedName.PTR = append((*ptrCloakedName).PTR, ptrFQDN)
 		ptrCloakedName.lineNo = lineNo + 1
 		cloakedNames[ptrQueryLine] = ptrCloakedName
 	}
 
 	for line, cloakedName := range cloakedNames {
 		if err := patternMatcher.Add(line, cloakedName, cloakedName.lineNo); err != nil {
-			return err
+			dlog.Error(err)
+			delete(cloakedNames, line)
+			continue
 		}
 	}
 
@@ -207,7 +221,8 @@ func ptrEntryToQuery(ptrEntry string) string {
 
 func ptrNameToFQDN(ptrLine string) string {
 	ptrLine = strings.TrimPrefix(ptrLine, "=")
-	return ptrLine + "."
+	ptrLine = strings.TrimPrefix(ptrLine, ".")
+	return fqdn(ptrLine)
 }
 
 func (plugin *PluginCloak) Drop() error {
@@ -306,13 +321,27 @@ func (plugin *PluginCloak) Eval(pluginsState *PluginsState, msg *dns.Msg) error 
 		return nil
 	}
 	cloakedName := xcloakedName.(*CloakedName)
+	// Follow aliases to other cloaked names. Loops were rejected when loading the rules.
+	for cloakedName.followsTarget() {
+		matched, _, next := plugin.patternMatcher.Eval(cloakedName.target)
+		if !matched {
+			break
+		}
+		cloakedName = next.(*CloakedName)
+	}
 	ttl, expired := plugin.ttl, false
 	var lastUpdate *time.Time
 	switch qtype {
 	case dns.TypeA:
 		lastUpdate = cloakedName.lastUpdate4
+		if cloakedName.ttl4 > 0 && cloakedName.ttl4 < ttl {
+			ttl = cloakedName.ttl4
+		}
 	case dns.TypeAAAA:
 		lastUpdate = cloakedName.lastUpdate6
+		if cloakedName.ttl6 > 0 && cloakedName.ttl6 < ttl {
+			ttl = cloakedName.ttl6
+		}
 	}
 	if lastUpdate != nil {
 		if elapsed := uint32(now.Sub(*lastUpdate).Seconds()); elapsed < ttl {
@@ -322,19 +351,11 @@ func (plugin *PluginCloak) Eval(pluginsState *PluginsState, msg *dns.Msg) error 
 		}
 	}
 	synth := EmptyResponseFromMessage(msg)
-	if cloakedName.followsTarget() && ((qtype == dns.TypeA && cloakedName.ipv4 == nil) ||
-		(qtype == dns.TypeAAAA && cloakedName.ipv6 == nil) || expired) {
+	if cloakedName.followsTarget() &&
+		((qtype == dns.TypeA && cloakedName.ipv4 == nil) || (qtype == dns.TypeAAAA && cloakedName.ipv6 == nil) || expired) {
 		target := cloakedName.target
 		plugin.RUnlock()
-		returnIPv4 := qtype == dns.TypeA
-		returnIPv6 := qtype == dns.TypeAAAA
-		foundIPs, _, err := pluginsState.xTransport.resolveUsingServers(
-			pluginsState.xTransport.mainProto,
-			target,
-			pluginsState.xTransport.internalResolvers,
-			returnIPv4,
-			returnIPv6,
-		)
+		foundIPs, negTTL, hasNegTTL, err := resolveCloakTarget(pluginsState.xTransport, target, qtype)
 		if err != nil {
 			synth.Rcode = dns.RcodeServerFailure
 			pluginsState.synthResponse = synth
@@ -343,23 +364,28 @@ func (plugin *PluginCloak) Eval(pluginsState *PluginsState, msg *dns.Msg) error 
 			return nil
 		}
 
-		// Use write lock to update cloakedName
-		plugin.Lock()
-		if len(foundIPs) > 0 {
-			n := Min(16, len(foundIPs))
-			switch qtype {
-			case dns.TypeA:
-				cloakedName.lastUpdate4 = &now
-				cloakedName.ipv4 = foundIPs[:n]
-			case dns.TypeAAAA:
-				cloakedName.lastUpdate6 = &now
-				cloakedName.ipv6 = foundIPs[:n]
+		// A negative answer with a zero TTL isn't cached, but still clears the expired addresses.
+		var updatedAt *time.Time
+		var cacheTTL uint32
+		var cachedIPs []net.IP
+		if len(foundIPs) > 0 || !hasNegTTL || negTTL > 0 {
+			updatedAt = &now
+			cacheTTL = plugin.ttl
+			if len(foundIPs) == 0 && hasNegTTL {
+				cacheTTL = min(cacheTTL, negTTL)
 			}
+			cachedIPs = slices.Clone(foundIPs[:min(16, len(foundIPs))])
+		}
+		plugin.Lock()
+		switch qtype {
+		case dns.TypeA:
+			cloakedName.lastUpdate4, cloakedName.ttl4, cloakedName.ipv4 = updatedAt, cacheTTL, cachedIPs
+		case dns.TypeAAAA:
+			cloakedName.lastUpdate6, cloakedName.ttl6, cloakedName.ipv6 = updatedAt, cacheTTL, cachedIPs
 		}
 		plugin.Unlock()
-
-		// Reacquire read lock
 		plugin.RLock()
+		ttl = cacheTTL
 	}
 	synth.Answer = []dns.RR{}
 	if qtype == dns.TypeA {
@@ -394,4 +420,119 @@ func (plugin *PluginCloak) Eval(pluginsState *PluginsState, msg *dns.Msg) error 
 	pluginsState.action = PluginsActionSynth
 	pluginsState.returnCode = PluginsReturnCodeCloak
 	return nil
+}
+
+// resolveCloakTarget resolves a cloaking target through our own listeners.
+// An empty answer is only trusted with an SOA or from a recursive server, so referrals and broken CNAME chains don't get cached as empty.
+func resolveCloakTarget(xTransport *XTransport, target string, qtype uint16) ([]net.IP, uint32, bool, error) {
+	if xTransport == nil {
+		return nil, 0, false, errors.New("Empty transport")
+	}
+	resolvers := xTransport.getInternalResolvers()
+	if len(resolvers) == 0 {
+		return nil, 0, false, errors.New("Empty resolvers")
+	}
+	protos := []string{"udp", "tcp"}
+	if xTransport.mainProto == "tcp" {
+		protos = []string{"tcp", "udp"}
+	}
+	transport := dns.NewTransport()
+	transport.ReadTimeout = ResolverReadTimeout
+	transport.WriteTimeout = ResolverReadTimeout
+	transport.Dialer.Timeout = ResolverReadTimeout
+	dnsClient := dns.Client{Transport: transport}
+	var lastErr error
+	for _, resolver := range resolvers {
+		for _, proto := range protos {
+			msg := dns.NewMsg(fqdn(target), qtype)
+			msg.RecursionDesired = true
+			msg.UDPSize = uint16(MaxDNSPacketSize)
+			msg.Security = true
+			ctx, cancel := context.WithTimeout(context.Background(), ResolverReadTimeout)
+			in, _, err := dnsClient.Exchange(ctx, msg, proto, resolver)
+			cancel()
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if in == nil {
+				lastErr = errors.New("empty DNS response")
+				continue
+			}
+			if err := validateResponseForQuery(msg, in); err != nil {
+				lastErr = err
+				continue
+			}
+			if in.Truncated {
+				lastErr = errors.New("truncated DNS response")
+				continue
+			}
+			if in.Rcode != dns.RcodeSuccess {
+				lastErr = fmt.Errorf("DNS resolution failed with rcode %d", in.Rcode)
+				continue
+			}
+			var ips []net.IP
+			for _, answer := range in.Answer {
+				if dns.RRToType(answer) == qtype {
+					switch qtype {
+					case dns.TypeA:
+						ips = append(ips, answer.(*dns.A).A.Addr.AsSlice())
+					case dns.TypeAAAA:
+						ips = append(ips, answer.(*dns.AAAA).AAAA.Addr.AsSlice())
+					}
+				}
+			}
+			if len(ips) > 0 {
+				return ips, 0, false, nil
+			}
+			// Follow the CNAME chain to the name that has no records.
+			terminalName := strings.TrimSuffix(strings.ToLower(target), ".")
+			for range len(in.Answer) {
+				advanced := false
+				for _, answer := range in.Answer {
+					if cname, ok := answer.(*dns.CNAME); ok {
+						owner := strings.TrimSuffix(strings.ToLower(cname.Hdr.Name), ".")
+						if owner == terminalName {
+							next := strings.TrimSuffix(strings.ToLower(cname.Target), ".")
+							if next != terminalName {
+								terminalName = next
+								advanced = true
+								break
+							}
+						}
+					}
+				}
+				if !advanced {
+					break
+				}
+			}
+			// The SOA has to be for that name or one of its parents (RFC 2308).
+			var negTTL uint32
+			hasSOA := false
+			for _, ns := range in.Ns {
+				if soa, ok := ns.(*dns.SOA); ok {
+					soaOwner := strings.TrimSuffix(strings.ToLower(soa.Hdr.Name), ".")
+					if soaOwner != "" && terminalName != soaOwner && !strings.HasSuffix(terminalName, "."+soaOwner) {
+						continue
+					}
+					ttl := min(soa.Hdr.TTL, soa.Minttl)
+					if !hasSOA || ttl < negTTL {
+						negTTL = ttl
+					}
+					hasSOA = true
+				}
+			}
+			if hasSOA {
+				return []net.IP{}, negTTL, true, nil
+			}
+			if in.RecursionAvailable && len(in.Answer) == 0 && len(in.Ns) == 0 {
+				return []net.IP{}, 0, false, nil
+			}
+			lastErr = errors.New("no IP addresses returned (incomplete or referral response)")
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("no IP addresses returned")
+	}
+	return nil, 0, false, lastErr
 }

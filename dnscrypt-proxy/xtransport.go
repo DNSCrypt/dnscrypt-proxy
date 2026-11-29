@@ -86,6 +86,7 @@ type XTransport struct {
 	timeout                  time.Duration
 	cachedIPs                CachedIPs
 	altSupport               AltSupport
+	resolversMu              sync.RWMutex
 	internalResolvers        []string
 	bootstrapResolvers       []string
 	mainProto                string
@@ -178,8 +179,6 @@ func ParseIP(ipStr string) net.IP {
 	return net.ParseIP(strings.TrimRight(strings.TrimLeft(ipStr, "["), "]"))
 }
 
-// If ttl < 0, never expire
-// Otherwise, ttl is set to max(ttl, MinResolverIPTTL)
 func uniqueNormalizedIPs(ips []net.IP) []net.IP {
 	if len(ips) == 0 {
 		return nil
@@ -201,6 +200,12 @@ func uniqueNormalizedIPs(ips []net.IP) []net.IP {
 	return unique
 }
 
+// resolverIPTTL applies the minimum TTL, plus jitter so that entries don't all expire at once.
+func resolverIPTTL(ttl time.Duration) time.Duration {
+	return max(ttl, MinResolverIPTTL) + time.Duration(rand.Int63n(int64(ResolverIPTTLMaxJitter)))
+}
+
+// A negative ttl means the entry never expires.
 func (xTransport *XTransport) saveCachedIPs(host string, ips []net.IP, ttl time.Duration) {
 	normalized := uniqueNormalizedIPs(ips)
 	if len(normalized) == 0 {
@@ -208,10 +213,6 @@ func (xTransport *XTransport) saveCachedIPs(host string, ips []net.IP, ttl time.
 	}
 	item := &CachedIPItem{ips: normalized}
 	if ttl >= 0 {
-		if ttl < MinResolverIPTTL {
-			ttl = MinResolverIPTTL
-		}
-		ttl += time.Duration(rand.Int63n(int64(ResolverIPTTLMaxJitter)))
 		expiration := time.Now().Add(ttl)
 		item.expiration = &expiration
 	}
@@ -444,7 +445,10 @@ func (xTransport *XTransport) rebuildTransport() {
 		http2Transport.AllowHTTP = false
 	}
 	xTransport.transport = transport
-	if xTransport.http3 {
+	xTransport.h3Transport = nil
+	if xTransport.http3 && (xTransport.proxyDialer != nil || xTransport.httpProxyFunction != nil) {
+		dlog.Warn("HTTP/3 is not supported when proxy or http_proxy is configured; disabling HTTP/3")
+	} else if xTransport.http3 {
 		dial := func(ctx context.Context, addrStr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 			dlog.Debugf("Dialing for H3: [%v]", addrStr)
 			host, port := ExtractHostAndPort(addrStr, stamps.DefaultPort)
@@ -515,6 +519,8 @@ func (xTransport *XTransport) rebuildTransport() {
 					}
 					continue
 				}
+				// quic-go doesn't close sockets it didn't create.
+				context.AfterFunc(conn.Context(), func() { _ = udpConn.Close() })
 				return conn, nil
 			}
 			return nil, lastErr
@@ -602,13 +608,49 @@ func (xTransport *XTransport) resolveUsingResolver(
 	return nil, 0, lastErr
 }
 
+func (xTransport *XTransport) setInternalResolvers(resolvers []string) {
+	cloned := append([]string(nil), resolvers...)
+	xTransport.resolversMu.Lock()
+	xTransport.internalResolvers = cloned
+	xTransport.resolversMu.Unlock()
+}
+
+func (xTransport *XTransport) getInternalResolvers() []string {
+	xTransport.resolversMu.RLock()
+	cloned := append([]string(nil), xTransport.internalResolvers...)
+	xTransport.resolversMu.RUnlock()
+	return cloned
+}
+
+func (xTransport *XTransport) getBootstrapResolvers() []string {
+	xTransport.resolversMu.RLock()
+	cloned := append([]string(nil), xTransport.bootstrapResolvers...)
+	xTransport.resolversMu.RUnlock()
+	return cloned
+}
+
+func (xTransport *XTransport) promoteResolver(list *[]string, resolver string) {
+	xTransport.resolversMu.Lock()
+	defer xTransport.resolversMu.Unlock()
+	s := *list
+	if len(s) < 2 || s[0] == resolver {
+		return
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] == resolver {
+			s[0], s[i] = s[i], s[0]
+			return
+		}
+	}
+}
+
 func (xTransport *XTransport) resolveUsingServers(
 	proto, host string,
 	resolvers []string,
 	returnIPv4, returnIPv6 bool,
-) (ips []net.IP, ttl time.Duration, err error) {
+) (ips []net.IP, ttl time.Duration, winner string, err error) {
 	if len(resolvers) == 0 {
-		return nil, 0, errors.New("Empty resolvers")
+		return nil, 0, "", errors.New("Empty resolvers")
 	}
 	var lastErr error
 	for i, resolver := range resolvers {
@@ -618,9 +660,8 @@ func (xTransport *XTransport) resolveUsingServers(
 			if err == nil && len(ips) > 0 {
 				if i > 0 {
 					dlog.Infof("Resolution succeeded with resolver %s[%s]", proto, resolver)
-					resolvers[0], resolvers[i] = resolvers[i], resolvers[0]
 				}
-				return ips, ttl, nil
+				return ips, ttl, resolver, nil
 			}
 			if err == nil {
 				err = errors.New("no IP addresses returned")
@@ -642,7 +683,7 @@ func (xTransport *XTransport) resolveUsingServers(
 	if lastErr == nil {
 		lastErr = errors.New("no IP addresses returned")
 	}
-	return nil, 0, lastErr
+	return nil, 0, "", lastErr
 }
 
 func (xTransport *XTransport) resolve(host string, returnIPv4, returnIPv6 bool) (ips []net.IP, ttl time.Duration, err error) {
@@ -652,9 +693,12 @@ func (xTransport *XTransport) resolve(host string, returnIPv4, returnIPv6 bool) 
 	}
 	if xTransport.ignoreSystemDNS {
 		if xTransport.internalResolverReady.Load() {
+			internalResolvers := xTransport.getInternalResolvers()
 			for _, proto := range protos {
-				ips, ttl, err = xTransport.resolveUsingServers(proto, host, xTransport.internalResolvers, returnIPv4, returnIPv6)
+				var winner string
+				ips, ttl, winner, err = xTransport.resolveUsingServers(proto, host, internalResolvers, returnIPv4, returnIPv6)
 				if err == nil {
+					xTransport.promoteResolver(&xTransport.internalResolvers, winner)
 					break
 				}
 			}
@@ -670,6 +714,7 @@ func (xTransport *XTransport) resolve(host string, returnIPv4, returnIPv6 bool) 
 		}
 	}
 	if err != nil {
+		bootstrapResolvers := xTransport.getBootstrapResolvers()
 		for _, proto := range protos {
 			if err != nil {
 				dlog.Noticef(
@@ -678,8 +723,10 @@ func (xTransport *XTransport) resolve(host string, returnIPv4, returnIPv6 bool) 
 					proto,
 				)
 			}
-			ips, ttl, err = xTransport.resolveUsingServers(proto, host, xTransport.bootstrapResolvers, returnIPv4, returnIPv6)
+			var winner string
+			ips, ttl, winner, err = xTransport.resolveUsingServers(proto, host, bootstrapResolvers, returnIPv4, returnIPv6)
 			if err == nil {
+				xTransport.promoteResolver(&xTransport.bootstrapResolvers, winner)
 				break
 			}
 		}
@@ -706,9 +753,7 @@ func (xTransport *XTransport) resolveAndUpdateCache(host string) error {
 	xTransport.markUpdatingCachedIP(host)
 
 	ips, ttl, err := xTransport.resolve(host, xTransport.useIPv4, xTransport.useIPv6)
-	if ttl < MinResolverIPTTL {
-		ttl = MinResolverIPTTL
-	}
+	ttl = resolverIPTTL(ttl)
 	selectedIPs := ips
 	if (err != nil || len(selectedIPs) == 0) && len(cachedIPs) > 0 {
 		dlog.Noticef("Using stale [%v] cached address for a grace period", host)
@@ -858,15 +903,17 @@ func (xTransport *XTransport) Fetch(
 		xTransport.transport.CloseIdleConnections()
 	}
 	statusCode := 503
+	var tlsState *tls.ConnectionState
 	if resp != nil {
 		defer resp.Body.Close()
 		statusCode = resp.StatusCode
+		tlsState = resp.TLS
 	}
 	if err != nil {
 		dlog.Debugf("[%s]: [%s]", req.URL, err)
-		return nil, statusCode, nil, rtt, err
+		return nil, statusCode, tlsState, rtt, err
 	}
-	if xTransport.h3Transport != nil && !hasAltSupport {
+	if xTransport.h3Transport != nil {
 		// In probe mode nothing rewrites the entry between the negative-cache read
 		// above and here, so reuse it rather than locking and looking it up again.
 		skipAltSvcParsing := xTransport.http3Probe && http3Suppressed
@@ -876,39 +923,22 @@ func (xTransport *XTransport) Fetch(
 
 		if !skipAltSvcParsing {
 			alt, found := resp.Header["Alt-Svc"]
-			altPort := uint16(port & 0xffff)
-			advertisesH3 := false
+			altPort, advertisesH3, cleared := parseAltSvcH3Port(alt, uint16(port&0xffff))
 			if found {
 				dlog.Debugf("Alt-Svc [%s]: [%s]", url.Host, alt)
-				for i, xalt := range alt {
-					if strings.TrimSpace(xalt) == "clear" {
-						dlog.Debugf("Alt-Svc clear for [%s] - HTTP/3 not available", url.Host)
-						altPort = 0
-						advertisesH3 = false
-						break
-					}
-					for j, v := range strings.Split(xalt, ";") {
-						if i >= 8 || j >= 16 {
-							break
-						}
-						v = strings.TrimSpace(v)
-						if after, ok := strings.CutPrefix(v, "h3=\":"); ok {
-							v = after
-							v = strings.TrimSuffix(v, "\"")
-							if xAltPort, err := strconv.ParseUint(v, 10, 16); err == nil && xAltPort <= 65535 {
-								altPort = uint16(xAltPort)
-								advertisesH3 = true
-								dlog.Debugf("Using HTTP/3 for [%s]", url.Host)
-								break
-							}
-						}
-					}
+				if cleared {
+					dlog.Debugf("Alt-Svc clear for [%s] - HTTP/3 not available", url.Host)
+				} else if advertisesH3 {
+					dlog.Debugf("Using HTTP/3 for [%s]", url.Host)
 				}
 			}
 			switch {
 			case h3ProbeFailed:
 				xTransport.recordHTTP3ProbeFailure(url.Host, advertisesH3)
-			case found:
+			case cleared:
+				xTransport.saveAltSupport(url.Host, 0)
+				dlog.Debugf("Cleared altPort for [%v]", url.Host)
+			case advertisesH3 && altPort > 0 && !hasAltSupport:
 				xTransport.saveAltSupport(url.Host, altPort)
 				dlog.Debugf("Caching altPort for [%v]", url.Host)
 			}
@@ -992,4 +1022,69 @@ func (xTransport *XTransport) ObliviousDoHQuery(
 	timeout time.Duration,
 ) ([]byte, int, *tls.ConnectionState, time.Duration, error) {
 	return xTransport.dohLikeQuery("application/oblivious-dns-message", useGet, url, body, timeout)
+}
+
+func splitOutsideQuotes(s string, sep byte, maxParts int) []string {
+	var parts []string
+	inQuotes := false
+	escaped := false
+	start := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuotes {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		if c == '"' {
+			inQuotes = true
+		} else if c == sep {
+			parts = append(parts, s[start:i])
+			start = i + 1
+			if maxParts > 0 && len(parts) >= maxParts {
+				return parts
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+func parseAltSvcH3Port(values []string, originPort uint16) (port uint16, advertisesH3 bool, cleared bool) {
+	for i, header := range values {
+		if i >= 8 {
+			break
+		}
+		trimmed := strings.TrimSpace(header)
+		if trimmed == "clear" {
+			return 0, false, true
+		}
+		for _, alt := range splitOutsideQuotes(trimmed, ',', 16) {
+			alt = strings.TrimSpace(alt)
+			if len(alt) == 0 {
+				continue
+			}
+			first, _, _ := strings.Cut(alt, ";")
+			after, ok := strings.CutPrefix(strings.TrimSpace(first), `h3=":`)
+			if !ok {
+				continue
+			}
+			portStr, ok := strings.CutSuffix(after, `"`)
+			if !ok || len(portStr) == 0 {
+				continue
+			}
+			if xAltPort, err := strconv.ParseUint(portStr, 10, 16); err == nil && xAltPort > 0 {
+				advertisesH3 = true
+				if originPort == 0 || uint16(xAltPort) == originPort {
+					return uint16(xAltPort), true, false
+				}
+			}
+		}
+	}
+	return 0, advertisesH3, false
 }
