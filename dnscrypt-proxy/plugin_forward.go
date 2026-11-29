@@ -47,12 +47,37 @@ type PluginForward struct {
 	dhcpdns            []*dhcpdns.Detector
 	proxyDialer        netproxy.Dialer
 	forceTCP           bool
+	sourceIPv4         bool
+	sourceIPv6         bool
+	userName           string
 
 	// Hot-reloading support
-	rwLock        sync.RWMutex
-	configFile    string
-	configWatcher *ConfigWatcher
-	stagingMap    []PluginForwardEntry
+	rwLock              sync.RWMutex
+	configFile          string
+	configWatcher       *ConfigWatcher
+	stagingMap          []PluginForwardEntry
+	stagingRequiresDHCP bool
+}
+
+func (plugin *PluginForward) startDHCPDetectorsLocked() {
+	if len(plugin.dhcpdns) > 0 {
+		return
+	}
+	if len(plugin.userName) > 0 {
+		dlog.Warn("DHCP/DNS detection may not work when 'user_name' is set or when starting as a non-root user")
+	}
+	if plugin.sourceIPv6 {
+		dlog.Notice("Starting a DHCP/DNS detector for IPv6")
+		d6 := &dhcpdns.Detector{RemoteIPPort: "[2001:DB8::53]:80"}
+		go d6.Serve(9, 10)
+		plugin.dhcpdns = append(plugin.dhcpdns, d6)
+	}
+	if plugin.sourceIPv4 {
+		dlog.Notice("Starting a DHCP/DNS detector for IPv4")
+		d4 := &dhcpdns.Detector{RemoteIPPort: "192.0.2.53:80"}
+		go d4.Serve(9, 10)
+		plugin.dhcpdns = append(plugin.dhcpdns, d4)
+	}
 }
 
 func (plugin *PluginForward) Name() string {
@@ -68,8 +93,11 @@ func (plugin *PluginForward) Init(proxy *Proxy) error {
 	dlog.Noticef("Loading the set of forwarding rules from [%s]", plugin.configFile)
 
 	plugin.forceTCP = proxy.forceTCP
+	plugin.sourceIPv4 = proxy.SourceIPv4
+	plugin.sourceIPv6 = proxy.SourceIPv6
+	plugin.userName = proxy.userName
 	if proxy.xTransport != nil {
-		plugin.bootstrapResolvers = proxy.xTransport.bootstrapResolvers
+		plugin.bootstrapResolvers = proxy.xTransport.getBootstrapResolvers()
 		if proxy.xTransport.proxyDialer != nil {
 			plugin.proxyDialer = *proxy.xTransport.proxyDialer
 		}
@@ -80,7 +108,7 @@ func (plugin *PluginForward) Init(proxy *Proxy) error {
 		return err
 	}
 
-	requiresDHCP, forwardMap, err := plugin.parseForwardFile(lines)
+	requiresDHCP, forwardMap, err := plugin.parseForwardFile(lines, false)
 	if err != nil {
 		return err
 	}
@@ -88,27 +116,14 @@ func (plugin *PluginForward) Init(proxy *Proxy) error {
 	plugin.forwardMap = forwardMap
 
 	if requiresDHCP {
-		if len(proxy.userName) > 0 {
-			dlog.Warn("DHCP/DNS detection may not work when 'user_name' is set or when starting as a non-root user")
-		}
-		if proxy.SourceIPv6 {
-			dlog.Notice("Starting a DHCP/DNS detector for IPv6")
-			d6 := &dhcpdns.Detector{RemoteIPPort: "[2001:DB8::53]:80"}
-			go d6.Serve(9, 10)
-			plugin.dhcpdns = append(plugin.dhcpdns, d6)
-		}
-		if proxy.SourceIPv4 {
-			dlog.Notice("Starting a DHCP/DNS detector for IPv4")
-			d4 := &dhcpdns.Detector{RemoteIPPort: "192.0.2.53:80"}
-			go d4.Serve(9, 10)
-			plugin.dhcpdns = append(plugin.dhcpdns, d4)
-		}
+		plugin.startDHCPDetectorsLocked()
 	}
 	return nil
 }
 
-// parseForwardFile parses forward rules from text
-func (plugin *PluginForward) parseForwardFile(lines string) (bool, []PluginForwardEntry, error) {
+// parseForwardFile parses forward rules from text.
+// In strict mode, a rule without a usable server is an error, so that a bad reload keeps the current routes.
+func (plugin *PluginForward) parseForwardFile(lines string, strict bool) (bool, []PluginForwardEntry, error) {
 	requiresDHCP := false
 	forwardMap := []PluginForwardEntry{}
 
@@ -228,6 +243,16 @@ func (plugin *PluginForward) parseForwardFile(lines string) (bool, []PluginForwa
 					)
 				}
 			}
+		} else if len(sequence) == 0 {
+			if strict {
+				return false, nil, fmt.Errorf(
+					"Syntax error for a forwarding rule at line %d: no valid server addresses for [%s]",
+					1+lineNo,
+					domain,
+				)
+			}
+			dlog.Criticalf("Ignoring forwarding rule for [%s] at line %d: no valid server addresses", domain, 1+lineNo)
+			continue
 		}
 		forwardMap = append(forwardMap, PluginForwardEntry{
 			domain:   domain,
@@ -255,7 +280,7 @@ func (plugin *PluginForward) PrepareReload() error {
 	}
 
 	// Parse the forward file
-	_, stagingMap, err := plugin.parseForwardFile(lines)
+	requiresDHCP, stagingMap, err := plugin.parseForwardFile(lines, true)
 	if err != nil {
 		return fmt.Errorf("error parsing config during reload preparation: %w", err)
 	}
@@ -263,6 +288,7 @@ func (plugin *PluginForward) PrepareReload() error {
 	// Store in staging area
 	plugin.rwLock.Lock()
 	plugin.stagingMap = stagingMap
+	plugin.stagingRequiresDHCP = requiresDHCP
 	plugin.rwLock.Unlock()
 
 	return nil
@@ -279,6 +305,10 @@ func (plugin *PluginForward) ApplyReload() error {
 
 	plugin.forwardMap = plugin.stagingMap
 	plugin.stagingMap = nil
+	if plugin.stagingRequiresDHCP {
+		plugin.startDHCPDetectorsLocked()
+	}
+	plugin.stagingRequiresDHCP = false
 
 	dlog.Noticef("Applied new configuration for plugin [%s]", plugin.Name())
 	return nil
@@ -318,6 +348,7 @@ func (plugin *PluginForward) Eval(pluginsState *PluginsState, msg *dns.Msg) erro
 
 	// Use read lock for thread-safe access to forwardMap
 	plugin.rwLock.RLock()
+	dhcpDetectors := plugin.dhcpdns
 	var sequence []SearchSequenceItem
 	viaProxy := false
 	for _, candidate := range plugin.forwardMap {
@@ -352,7 +383,7 @@ func (plugin *PluginForward) Eval(pluginsState *PluginsState, msg *dns.Msg) erro
 			server = plugin.bootstrapResolvers[rand.Intn(len(plugin.bootstrapResolvers))]
 		case DHCP:
 			const maxInconsistency = 9
-			for _, dhcpdns := range plugin.dhcpdns {
+			for _, dhcpdns := range dhcpDetectors {
 				inconsistency, ip, dhcpDNS, err := dhcpdns.Status()
 				if err != nil && ip != "" && inconsistency > maxInconsistency {
 					dlog.Infof("No response from the DHCP server while resolving [%s]: %v", qName, err)
@@ -415,6 +446,7 @@ func (plugin *PluginForward) Eval(pluginsState *PluginsState, msg *dns.Msg) erro
 
 		// Create a clean copy of the message without Extra section for forwarding
 		forwardMsg := msg.Copy()
+		forwardMsg.ID = dns.ID()
 		forwardMsg.Extra = nil
 		forwardMsg.Data = nil // Clear packed data so Exchange will re-pack without Extra
 
@@ -426,13 +458,17 @@ func (plugin *PluginForward) Eval(pluginsState *PluginsState, msg *dns.Msg) erro
 			if sequence[i].typ == Bootstrap && plugin.forceTCP {
 				proto = "tcp"
 			}
+			hopTimeout := 2 * time.Second
+			if pluginsState.timeout > 0 && pluginsState.timeout < hopTimeout {
+				hopTimeout = pluginsState.timeout
+			}
 			dlog.Debugf("Forwarding [%s] to [%s]", qName, server)
-			respMsg, err = plugin.exchangeDirect(forwardMsg, proto, server, pluginsState.timeout)
+			respMsg, err = plugin.exchangeDirect(forwardMsg, proto, server, hopTimeout)
 		}
 		if err != nil {
 			continue
 		}
-		if err = validateResponseQuestion(forwardMsg, respMsg); err != nil {
+		if err = validateResponseForQuery(forwardMsg, respMsg); err != nil {
 			continue
 		}
 		if !respMsg.Security {
@@ -464,22 +500,74 @@ func (plugin *PluginForward) exchangeDirect(
 	server string,
 	timeout time.Duration,
 ) (*dns.Msg, error) {
-	client := dns.Client{}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	respMsg, _, err := client.Exchange(ctx, forwardMsg, proto, server)
-	cancel()
-	if err != nil && (respMsg == nil || !respMsg.Truncated) {
-		return nil, err
-	}
-	if respMsg != nil && respMsg.Truncated {
-		ctx, cancel = context.WithTimeout(context.Background(), timeout)
-		respMsg, _, err = client.Exchange(ctx, forwardMsg, "tcp", server)
-		cancel()
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	var dialer net.Dialer
+	exchangeTCP := func() (*dns.Msg, error) {
+		conn, err := dialer.DialContext(ctx, "tcp", server)
 		if err != nil {
 			return nil, err
 		}
+		defer conn.Close()
+		return exchangeOverStream(ctx, conn, forwardMsg, deadline)
 	}
-	return respMsg, nil
+	if proto == "tcp" {
+		return exchangeTCP()
+	}
+
+	conn, err := dialer.DialContext(ctx, proto, server)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	if err := forwardMsg.Pack(); err != nil {
+		return nil, err
+	}
+	if _, err := conn.Write(forwardMsg.Data); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, max(MaxDNSPacketSize, int(forwardMsg.UDPSize)))
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return nil, err
+		}
+		respMsg := &dns.Msg{Data: buf[:n:n]}
+		unpackErr := respMsg.Unpack()
+		if unpackErr != nil && !respMsg.Truncated {
+			continue
+		}
+		if validateResponseHeader(forwardMsg, respMsg) != nil {
+			continue
+		}
+		// A truncated reply may omit the question, and we only use it to switch to TCP.
+		if (!respMsg.Truncated || len(respMsg.Question) > 0) && validateResponseQuestion(forwardMsg, respMsg) != nil {
+			continue
+		}
+		if respMsg.Truncated {
+			return exchangeTCP()
+		}
+		return respMsg, nil
+	}
+}
+
+func exchangeOverStream(ctx context.Context, conn net.Conn, msg *dns.Msg, deadline time.Time) (*dns.Msg, error) {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil, context.DeadlineExceeded
+	}
+	// The DNS client sets its own deadlines, so cap them to ours.
+	conn = &deadlineCappedConn{Conn: conn, deadline: deadline}
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	client := dns.Client{Transport: &dns.Transport{ReadTimeout: remaining, WriteTimeout: remaining}}
+	respMsg, _, err := client.ExchangeWithConn(ctx, msg, conn)
+	return respMsg, err
 }
 
 // deadlineCappedConn caps every deadline set on the underlying connection, so helpers
@@ -532,19 +620,7 @@ func (plugin *PluginForward) exchangeViaProxy(
 	}
 	defer conn.Close()
 	deadline, _ := ctx.Deadline()
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return nil, fmt.Errorf("timeout while connecting to [%s] through the proxy", server)
-	}
-	// ExchangeWithConn dereferences the client transport and replaces the connection's
-	// read and write deadlines with its own timeouts, so the transport must be non-nil
-	// and the wrapper is what keeps the query timeout an end-to-end bound.
-	conn = &deadlineCappedConn{Conn: conn, deadline: deadline}
-	if err := conn.SetDeadline(deadline); err != nil {
-		return nil, err
-	}
-	client := dns.Client{Transport: &dns.Transport{ReadTimeout: remaining, WriteTimeout: remaining}}
-	respMsg, _, err := client.ExchangeWithConn(ctx, forwardMsg, conn)
+	respMsg, err := exchangeOverStream(ctx, conn, forwardMsg, deadline)
 	if err != nil {
 		return nil, fmt.Errorf("proxied exchange with [%s] failed: %w", server, err)
 	}
