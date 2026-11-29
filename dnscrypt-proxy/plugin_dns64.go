@@ -52,8 +52,10 @@ func (plugin *PluginDNS64) Init(proxy *Proxy) error {
 			if err != nil {
 				return err
 			}
-			if ones, _ := pref.Mask.Size(); ones > 96 {
-				return errors.New("DNS64 prefixes must be /96 or shorter")
+			ones, bits := pref.Mask.Size()
+			if bits != net.IPv6len*8 ||
+				(ones != 32 && ones != 40 && ones != 48 && ones != 56 && ones != 64 && ones != 96) {
+				return errors.New("DNS64 prefixes must be IPv6 /32, /40, /48, /56, /64, or /96")
 			}
 			dlog.Noticef("Registered DNS64 prefix [%s]", pref.String())
 			plugin.pref64 = append(plugin.pref64, pref)
@@ -80,7 +82,8 @@ func (plugin *PluginDNS64) Reload() error {
 }
 
 func (plugin *PluginDNS64) Eval(pluginsState *PluginsState, msg *dns.Msg) error {
-	if hasAAAAAnswer(msg) {
+	// Errors other than NXDOMAIN count as an empty answer (RFC 6147 section 5.1.2).
+	if msg.Rcode == dns.RcodeNameError || msg.Truncated || hasAAAAAnswer(msg) {
 		return nil
 	}
 
@@ -113,31 +116,29 @@ func (plugin *PluginDNS64) Eval(pluginsState *PluginsState, msg *dns.Msg) error 
 	plugin.proxy.clientsCountDec()
 
 	if len(respPacket) == 0 {
-		return errors.New("Empty response from DNS64 trampoline query")
+		return nil
 	}
 
 	resp := dns.Msg{Data: respPacket}
 	if err := resp.Unpack(); err != nil {
-		return err
-	}
-
-	if resp.Rcode != dns.RcodeSuccess {
 		return nil
 	}
 
-	if len(resp.Answer) == 0 {
+	if resp.Rcode != dns.RcodeSuccess || resp.Truncated || len(resp.Answer) == 0 {
 		return nil
 	}
 
+	// Capped by the negative TTL of the AAAA answer (RFC 6147 section 5.1.7).
 	initialTTL := uint32(600)
-	for _, ns := range resp.Ns {
-		header := ns.Header()
-		if dns.RRToType(ns) == dns.TypeSOA {
-			initialTTL = header.TTL
+	for _, ns := range msg.Ns {
+		if soa, ok := ns.(*dns.SOA); ok {
+			initialTTL = min(soa.Hdr.TTL, soa.Minttl)
+			break
 		}
 	}
 
 	synth64 := make([]dns.RR, 0)
+	synthesizedAAAA := 0
 	for _, answer := range resp.Answer {
 		header := answer.Header()
 		rrtype := dns.RRToType(answer)
@@ -159,15 +160,21 @@ func (plugin *PluginDNS64) Eval(pluginsState *PluginsState, msg *dns.Msg) error 
 					}
 					synthAAAA.AAAA = rdata.AAAA{Addr: netip.AddrFrom16([16]byte(ipv6.To16()))}
 					synth64 = append(synth64, synthAAAA)
+					synthesizedAAAA++
 				}
 				plugin.pref64Mutex.RUnlock()
 			}
 		}
 	}
 
+	if synthesizedAAAA == 0 {
+		return nil
+	}
+
+	msg.Rcode = dns.RcodeSuccess
 	msg.Answer = synth64
+	msg.Ns = nil
 	msg.AuthenticatedData = false
-	msg.UDPSize = uint16(MaxDNSUDPSafePacketSize)
 
 	pluginsState.returnCode = PluginsReturnCodeCloak
 
@@ -210,6 +217,9 @@ func (plugin *PluginDNS64) fetchPref64(resolver string) error {
 
 	if resp == nil || resp.Rcode != dns.RcodeSuccess {
 		return errors.New("Unable to fetch Pref64")
+	}
+	if err := validateResponseForQuery(msg, resp); err != nil {
+		return err
 	}
 
 	uniqPrefixes := make(map[string]struct{})
