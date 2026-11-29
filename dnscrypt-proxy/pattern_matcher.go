@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
+	"path"
 	"strings"
 
 	"github.com/k-sone/critbitgo"
@@ -52,6 +52,7 @@ func isGlobCandidate(str string) bool {
 }
 
 func (patternMatcher *PatternMatcher) Add(pattern string, val any, position int) error {
+	pattern = strings.ToLower(pattern)
 	// Determine pattern type based on wildcards and special characters
 	leadingStar := strings.HasPrefix(pattern, "*")
 	trailingStar := strings.HasSuffix(pattern, "*")
@@ -61,8 +62,7 @@ func (patternMatcher *PatternMatcher) Add(pattern string, val any, position int)
 	// Check for glob pattern with wildcard characters
 	if isGlobCandidate(pattern) {
 		patternType = PatternTypePattern
-		_, err := filepath.Match(pattern, "example.com") // Validate pattern syntax
-		if len(pattern) < 2 || err != nil {
+		if _, err := path.Match(pattern, ""); len(pattern) < 2 || err != nil {
 			return fmt.Errorf("Syntax error in the rule file at line %d", position)
 		}
 	} else if leadingStar && trailingStar {
@@ -98,13 +98,16 @@ func (patternMatcher *PatternMatcher) Add(pattern string, val any, position int)
 		return fmt.Errorf("Syntax error in the rule file at line %d", position)
 	}
 
-	pattern = strings.ToLower(pattern)
 	switch patternType {
 	case PatternTypeSubstring:
-		patternMatcher.substrings = append(patternMatcher.substrings, pattern)
+		if _, exists := patternMatcher.indirectVals[pattern]; !exists {
+			patternMatcher.substrings = append(patternMatcher.substrings, pattern)
+		}
 		patternMatcher.indirectVals[pattern] = val
 	case PatternTypePattern:
-		patternMatcher.patterns = append(patternMatcher.patterns, pattern)
+		if _, exists := patternMatcher.indirectVals[pattern]; !exists {
+			patternMatcher.patterns = append(patternMatcher.patterns, pattern)
+		}
 		patternMatcher.indirectVals[pattern] = val
 	case PatternTypePrefix:
 		patternMatcher.prefixes.Insert([]byte(pattern), val)
@@ -144,7 +147,7 @@ func (patternMatcher *PatternMatcher) Eval(qName string) (reject bool, reason st
 	}
 
 	for _, pattern := range patternMatcher.patterns {
-		if found, _ := filepath.Match(pattern, qName); found {
+		if found, _ := path.Match(pattern, qName); found {
 			return true, pattern, patternMatcher.indirectVals[pattern]
 		}
 	}

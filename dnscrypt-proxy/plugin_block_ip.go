@@ -166,12 +166,9 @@ func (plugin *PluginBlockIP) Eval(pluginsState *PluginsState, msg *dns.Msg) erro
 			reject, reason = true, ipStr
 			break
 		}
-		match, _, found := plugin.blockedPrefixes.Root().LongestPrefix([]byte(ipStr))
-		if found {
-			if len(match) == len(ipStr) || (ipStr[len(match)] == '.' || ipStr[len(match)] == ':') {
-				reject, reason = true, string(match)+"*"
-				break
-			}
+		if rule, found := matchIPPrefixRule(plugin.blockedPrefixes, ipStr); found {
+			reject, reason = true, rule
+			break
 		}
 		if plugin.blockedNetworks.Size() > 0 {
 			if ip := net.ParseIP(ipStr); ip != nil {

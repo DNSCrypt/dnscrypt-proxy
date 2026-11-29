@@ -39,7 +39,7 @@ func (blockedNames *BlockedNames) check(pluginsState *PluginsState, qName string
 		clientIPStr, ok := ExtractClientIPStrEncrypted(pluginsState, blockedNames.ipCryptConfig)
 		if !ok {
 			// Ignore internal flow.
-			return false, nil
+			return true, nil
 		}
 
 		if err := WritePluginLog(blockedNames.logger, blockedNames.format, clientIPStr, qName, reason); err != nil {

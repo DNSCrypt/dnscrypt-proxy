@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"codeberg.org/miekg/dns"
+	iradix "github.com/hashicorp/go-immutable-radix/v2"
+	"github.com/k-sone/critbitgo"
 )
 
 func TestIPRulesAddressMatching(t *testing.T) {
@@ -103,5 +105,62 @@ func TestIPRulesAddressMatching(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// checkIPRulesMatch loads rules as both a block list and an allow list, and expects each answer to be caught by both.
+func checkIPRulesMatch(t *testing.T, rules string, answers ...string) {
+	t.Helper()
+	rulesFile := writeTestFile(t, "ips.txt", rules)
+	proxy := &Proxy{blockIPFile: rulesFile, allowedIPFile: rulesFile}
+	blockPlugin, allowPlugin := new(PluginBlockIP), new(PluginAllowedIP)
+	if err := blockPlugin.Init(proxy); err != nil {
+		t.Fatal(err)
+	}
+	if err := allowPlugin.Init(proxy); err != nil {
+		t.Fatal(err)
+	}
+	for _, answer := range answers {
+		rr := mustRR("example.org. 60 IN " + answer)
+		msg := dns.NewMsg("example.org.", dns.RRToType(rr))
+		msg.Response = true
+		msg.Answer = []dns.RR{rr}
+
+		blockState := NewPluginsState(proxy, "udp", nil, "udp", time.Now())
+		blockState.qName = "example.org"
+		if err := blockPlugin.Eval(&blockState, msg); err != nil {
+			t.Fatal(err)
+		}
+		if blockState.action != PluginsActionReject {
+			t.Errorf("block rules didn't match %q", answer)
+		}
+
+		allowState := NewPluginsState(proxy, "udp", nil, "udp", time.Now())
+		allowState.qName = "example.org"
+		if err := allowPlugin.Eval(&allowState, msg); err != nil {
+			t.Fatal(err)
+		}
+		if allowState.sessionData["whitelisted"] != true {
+			t.Errorf("allow rules didn't match %q", answer)
+		}
+	}
+}
+
+func TestIPRulesFallBackToShorterWildcard(t *testing.T) {
+	checkIPRulesMatch(t, "10.*\n10.1.*\n", "A 10.10.0.1")
+}
+
+// "::" must keep its last colon, and a trailing dot after an IPv4 address is still accepted.
+func TestIPRulesNormalizeExactAddresses(t *testing.T) {
+	checkIPRulesMatch(t, "1.2.3.4.\n::\n2001:db8::\n2001:0db8::1\n", "A 1.2.3.4", "AAAA ::", "AAAA 2001:db8::", "AAAA 2001:db8::1")
+}
+
+func TestLoadIPRulesSkipsInvalidExactAddresses(t *testing.T) {
+	ips := make(map[string]any)
+	if _, err := LoadIPRules("not-an-ip\n1.2.3.4:\n2001:db8::1.\n:::\n2001:db8:::\n", iradix.New[struct{}](), ips, critbitgo.NewNet()); err != nil {
+		t.Fatal(err)
+	}
+	if len(ips) != 0 {
+		t.Errorf("invalid exact rules were loaded: %v", ips)
 	}
 }
