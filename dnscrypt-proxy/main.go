@@ -114,6 +114,7 @@ func main() {
 		go app.AppMain()
 		<-app.quit
 		dlog.Notice("Quit signal received...")
+		_ = app.Stop(nil)
 	}
 }
 
@@ -141,8 +142,11 @@ func (app *App) AppMain() {
 }
 
 func (app *App) Stop(service service.Service) error {
-	if app.proxy != nil && app.proxy.udpConnPool != nil {
-		app.proxy.udpConnPool.Close()
+	if app.proxy != nil {
+		app.proxy.stopMonitoringUI()
+		if app.proxy.udpConnPool != nil {
+			app.proxy.udpConnPool.Close()
+		}
 	}
 	if err := PidFileRemove(); err != nil {
 		dlog.Warnf("Failed to remove the PID file: [%v]", err)

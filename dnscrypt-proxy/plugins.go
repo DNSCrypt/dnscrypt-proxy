@@ -90,6 +90,7 @@ type PluginsState struct {
 	cacheNegMinTTL                   uint32
 	cacheMinTTL                      uint32
 	cacheHit                         bool
+	servedStale                      bool
 	dnssec                           bool
 }
 
@@ -108,9 +109,6 @@ func (proxy *Proxy) InitPluginsGlobals() error {
 
 	*queryPlugins = append(*queryPlugins, Plugin(new(PluginFirefox)))
 
-	if len(proxy.ednsClientSubnets) != 0 {
-		*queryPlugins = append(*queryPlugins, Plugin(new(PluginECS)))
-	}
 	if len(proxy.blockNameFile) != 0 {
 		*queryPlugins = append(*queryPlugins, Plugin(new(PluginBlockName)))
 	}
@@ -121,6 +119,9 @@ func (proxy *Proxy) InitPluginsGlobals() error {
 		*queryPlugins = append(*queryPlugins, Plugin(new(PluginCloak)))
 	}
 	*queryPlugins = append(*queryPlugins, Plugin(new(PluginGetSetPayloadSize)))
+	if len(proxy.ednsClientSubnets) != 0 {
+		*queryPlugins = append(*queryPlugins, Plugin(new(PluginECS)))
+	}
 	if proxy.cache {
 		*queryPlugins = append(*queryPlugins, Plugin(new(PluginCache)))
 	}
@@ -290,6 +291,7 @@ func (pluginsState *PluginsState) ApplyQueryPlugins(
 	dlog.Debugf("Handling query for [%v]", qName)
 	pluginsState.qName = qName
 	pluginsState.questionMsg = &msg
+	pluginsState.maxUnencryptedUDPSafePayloadSize = max(512, int(msg.UDPSize))
 	if len(*pluginsGlobals.queryPlugins) > 0 {
 		pluginsGlobals.RLock()
 		for _, plugin := range *pluginsGlobals.queryPlugins {
@@ -343,7 +345,7 @@ func (pluginsState *PluginsState) ApplyResponsePlugins(
 	if err := validateResponseForQuery(pluginsState.questionMsg, &msg); err != nil {
 		return packet, err
 	}
-	switch Rcode(packet) {
+	switch msg.Rcode {
 	case dns.RcodeSuccess:
 		pluginsState.returnCode = PluginsReturnCodePass
 	case dns.RcodeNameError:

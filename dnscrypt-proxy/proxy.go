@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
 	"runtime"
@@ -17,7 +18,6 @@ import (
 	stamps "github.com/jedisct1/go-dnsstamps"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
-	netproxy "golang.org/x/net/proxy"
 )
 
 type Proxy struct {
@@ -41,6 +41,8 @@ type Proxy struct {
 	localDoHListenAddresses  []string
 	monitoringUI             MonitoringUIConfig
 	monitoringInstance       *MonitoringUI
+	monitoringMu             sync.Mutex
+	monitoringStopped        bool
 	xTransport               *XTransport
 	allWeeklyRanges          *map[string]WeeklyRanges
 	routes                   *map[string][]string
@@ -293,22 +295,29 @@ func (proxy *Proxy) StartProxy() {
 
 	// Initialize and start the monitoring UI if enabled
 	if proxy.monitoringUI.Enabled {
-		dlog.Noticef("Initializing monitoring UI")
-		proxy.monitoringInstance = NewMonitoringUI(proxy)
-		if proxy.monitoringInstance == nil {
-			dlog.Errorf("Failed to create monitoring UI instance")
-		} else {
-			dlog.Noticef("Starting monitoring UI")
-			if err := proxy.monitoringInstance.Start(); err != nil {
-				dlog.Errorf("Failed to start monitoring UI: %v", err)
+		proxy.monitoringMu.Lock()
+		if !proxy.monitoringStopped {
+			dlog.Noticef("Initializing monitoring UI")
+			ui := NewMonitoringUI(proxy)
+			if ui == nil {
+				dlog.Errorf("Failed to create monitoring UI instance")
 			} else {
-				dlog.Noticef("Monitoring UI started successfully")
+				dlog.Noticef("Starting monitoring UI")
+				if err := ui.Start(); err != nil {
+					dlog.Errorf("Failed to start monitoring UI: %v", err)
+				} else {
+					proxy.monitoringInstance = ui
+					dlog.Noticef("Monitoring UI started successfully")
+				}
 			}
 		}
+		proxy.monitoringMu.Unlock()
 	}
 
+	proxy.xTransport.internalResolverReady.Store(false)
+	proxy.xTransport.setInternalResolvers(proxy.listenAddresses)
 	proxy.startAcceptingClients()
-	if !proxy.child {
+	if !proxy.showCerts {
 		// Notify the service manager that dnscrypt-proxy is ready. dnscrypt-proxy manages itself in case
 		// servers are not immediately live/reachable. The service manager may assume it is initialized and
 		// functioning properly. Note that the service manager 'Ready' signal is delayed if netprobe
@@ -317,8 +326,6 @@ func (proxy *Proxy) StartProxy() {
 			dlog.Fatal(err)
 		}
 	}
-	proxy.xTransport.internalResolverReady.Store(false)
-	proxy.xTransport.internalResolvers = proxy.listenAddresses
 	liveServers, err := proxy.serversInfo.refresh(proxy)
 	if liveServers > 0 {
 		proxy.certIgnoreTimestamp = false
@@ -330,11 +337,15 @@ func (proxy *Proxy) StartProxy() {
 		dlog.Error(err)
 		dlog.Notice("dnscrypt-proxy is waiting for at least one server to be reachable")
 	}
+	proxy.serversInfo.RLock()
+	hasRegisteredServers := len(proxy.serversInfo.registeredServers) > 0
+	proxy.serversInfo.RUnlock()
 	go func() {
 		lastLogTime := time.Now()
 		for {
-			clocksmith.Sleep(PrefetchSources(proxy.xTransport, proxy.sources))
+			delay := PrefetchSources(proxy.xTransport, proxy.sources)
 			proxy.updateRegisteredServers()
+			clocksmith.Sleep(delay)
 
 			// Log WP2 statistics every 5 minutes if debug logging is enabled
 			if time.Since(lastLogTime) > 5*time.Minute {
@@ -345,7 +356,7 @@ func (proxy *Proxy) StartProxy() {
 			runtime.GC()
 		}
 	}()
-	if len(proxy.serversInfo.registeredServers) > 0 {
+	if hasRegisteredServers {
 		go func() {
 			for {
 				delay := proxy.certRefreshDelay
@@ -458,10 +469,28 @@ func (proxy *Proxy) updateRegisteredServers() error {
 	}
 	if proxy.xTransport.certHashes.Load() != nil {
 		certHashes := make(map[string][][]byte)
+		addHashes := func(stamp stamps.ServerStamp) {
+			key := certHashesHostKey(stamp.ProviderName)
+			certHashes[key] = append(certHashes[key], stamp.Hashes...)
+		}
 		for _, registeredServer := range proxy.registeredServers {
-			if stamp := registeredServer.stamp; stamp.Proto == stamps.StampProtoTypeDoH {
-				key := certHashesHostKey(stamp.ProviderName)
-				certHashes[key] = append(certHashes[key], stamp.Hashes...)
+			if registeredServer.stamp.Proto == stamps.StampProtoTypeDoH {
+				addHashes(registeredServer.stamp)
+			}
+		}
+		for _, registeredRelay := range proxy.registeredRelays {
+			if stamp := registeredRelay.stamp; stamp.Proto == stamps.StampProtoTypeODoHRelay && len(stamp.Hashes) > 0 {
+				addHashes(stamp)
+			}
+		}
+		if proxy.routes != nil {
+			for _, via := range *proxy.routes {
+				for _, relayName := range via {
+					if stamp, err := stamps.NewServerStampFromString(relayName); err == nil &&
+						stamp.Proto == stamps.StampProtoTypeODoHRelay && len(stamp.Hashes) > 0 {
+						addHashes(stamp)
+					}
+				}
 			}
 		}
 		proxy.xTransport.certHashes.Store(&certHashes)
@@ -499,6 +528,10 @@ func (proxy *Proxy) udpListener(clientPc *net.UDPConn) {
 		buffer := make([]byte, MaxDNSPacketSize-1)
 		length, oobLength, _, udpAddr, err := clientPc.ReadMsgUDP(buffer, oob)
 		if err != nil {
+			if isUDPMessageTooLongError(err) {
+				dlog.Debugf("Dropping oversized UDP packet: %v", err)
+				continue
+			}
 			return
 		}
 		packet := buffer[:length]
@@ -533,6 +566,9 @@ func (proxy *Proxy) tcpListener(acceptPc *net.TCPListener) {
 	for {
 		clientPc, err := acceptPc.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
 			continue
 		}
 		if !proxy.clientsCountInc() {
@@ -656,95 +692,64 @@ func (proxy *Proxy) exchangeWithUDPServer(
 	upstreamAddr := serverInfo.UDPAddr
 	if serverInfo.Relay != nil && serverInfo.Relay.Dnscrypt != nil {
 		upstreamAddr = serverInfo.Relay.Dnscrypt.RelayUDPAddr
+		proxy.prepareForRelay(serverInfo.UDPAddr.IP, serverInfo.UDPAddr.Port, &encryptedQuery)
 	}
 
-	proxyDialer := proxy.xTransport.proxyDialer
-	if proxyDialer != nil {
-		return proxy.exchangeWithUDPServerViaProxy(serverInfo, sharedKey, encryptedQuery, clientNonce, queryEpoch, upstreamAddr, proxyDialer)
+	if proxyDialer := proxy.xTransport.proxyDialer; proxyDialer != nil {
+		pc, err := (*proxyDialer).Dial("udp", upstreamAddr.String())
+		if err != nil {
+			return nil, err
+		}
+		defer pc.Close()
+		encryptedResponse, _, err := udpExchangeWithRetry(pc, encryptedQuery, serverInfo.Timeout, serverInfo.Name)
+		if err != nil {
+			return nil, err
+		}
+		return proxy.Decrypt(serverInfo, sharedKey, encryptedResponse, clientNonce, queryEpoch)
 	}
 
 	pc, err := proxy.udpConnPool.Get(upstreamAddr)
 	if err != nil {
 		return nil, err
 	}
-
-	if err := pc.SetDeadline(time.Now().Add(serverInfo.Timeout)); err != nil {
+	encryptedResponse, retried, err := udpExchangeWithRetry(pc, encryptedQuery, serverInfo.Timeout, serverInfo.Name)
+	if err != nil {
 		proxy.udpConnPool.Discard(pc)
 		return nil, err
 	}
-
-	query := encryptedQuery
-	if serverInfo.Relay != nil && serverInfo.Relay.Dnscrypt != nil {
-		proxy.prepareForRelay(serverInfo.UDPAddr.IP, serverInfo.UDPAddr.Port, &query)
-	}
-
-	encryptedResponse := make([]byte, MaxDNSPacketSize)
-	var readErr error
-	for tries := 2; tries > 0; tries-- {
-		if _, err := pc.Write(query); err != nil {
-			proxy.udpConnPool.Discard(pc)
-			return nil, err
-		}
-		length, err := pc.Read(encryptedResponse)
-		if err == nil {
-			encryptedResponse = encryptedResponse[:length]
-			readErr = nil
-			break
-		}
-		readErr = err
-		dlog.Debugf("[%v] Retry on timeout", serverInfo.Name)
-	}
-
-	if readErr != nil {
+	decrypted, err := proxy.Decrypt(serverInfo, sharedKey, encryptedResponse, clientNonce, queryEpoch)
+	// After a retry, a late reply to the first query may still arrive on this socket.
+	if err != nil || retried {
 		proxy.udpConnPool.Discard(pc)
-		return nil, readErr
+		return decrypted, err
 	}
-
 	proxy.udpConnPool.Put(upstreamAddr, pc)
-
-	return proxy.Decrypt(serverInfo, sharedKey, encryptedResponse, clientNonce, queryEpoch)
+	return decrypted, nil
 }
 
-func (proxy *Proxy) exchangeWithUDPServerViaProxy(
-	serverInfo *ServerInfo,
-	sharedKey *[32]byte,
-	encryptedQuery []byte,
-	clientNonce []byte,
-	queryEpoch uint64,
-	upstreamAddr *net.UDPAddr,
-	proxyDialer *netproxy.Dialer,
-) ([]byte, error) {
-	pc, err := (*proxyDialer).Dial("udp", upstreamAddr.String())
-	if err != nil {
-		return nil, err
+func udpExchangeWithRetry(pc net.Conn, query []byte, timeout time.Duration, serverName string) (response []byte, retried bool, err error) {
+	attemptTimeout := timeout / 2
+	if attemptTimeout <= 0 {
+		attemptTimeout = timeout
 	}
-	defer pc.Close()
-
-	if err := pc.SetDeadline(time.Now().Add(serverInfo.Timeout)); err != nil {
-		return nil, err
-	}
-	if serverInfo.Relay != nil && serverInfo.Relay.Dnscrypt != nil {
-		proxy.prepareForRelay(serverInfo.UDPAddr.IP, serverInfo.UDPAddr.Port, &encryptedQuery)
-	}
-	encryptedResponse := make([]byte, MaxDNSPacketSize)
-	var readErr error
-	for tries := 2; tries > 0; tries-- {
-		if _, err := pc.Write(encryptedQuery); err != nil {
-			return nil, err
+	buf := make([]byte, MaxDNSPacketSize)
+	for attempt := range 2 {
+		retried = attempt > 0
+		if retried {
+			dlog.Debugf("[%v] Retry on timeout", serverName)
 		}
-		length, err := pc.Read(encryptedResponse)
-		if err == nil {
-			encryptedResponse = encryptedResponse[:length]
-			readErr = nil
-			break
+		if err = pc.SetDeadline(time.Now().Add(attemptTimeout)); err != nil {
+			return nil, retried, err
 		}
-		readErr = err
-		dlog.Debugf("[%v] Retry on timeout", serverInfo.Name)
+		if _, err = pc.Write(query); err != nil {
+			return nil, retried, err
+		}
+		var n int
+		if n, err = pc.Read(buf); err == nil {
+			return buf[:n], retried, nil
+		}
 	}
-	if readErr != nil {
-		return nil, readErr
-	}
-	return proxy.Decrypt(serverInfo, sharedKey, encryptedResponse, clientNonce, queryEpoch)
+	return nil, retried, err
 }
 
 func (proxy *Proxy) exchangeWithTCPServer(
@@ -939,7 +944,7 @@ func (proxy *Proxy) processIncomingQuery(
 			exchangeResponse, err := handleDNSExchange(proxy, serverInfo, &pluginsState, query, serverProto)
 
 			// Update server statistics for WP2 strategy
-			success := (err == nil && exchangeResponse != nil)
+			success := (err == nil && exchangeResponse != nil && !pluginsState.servedStale)
 			proxy.serversInfo.updateServerStats(serverName, success)
 
 			if err != nil || exchangeResponse == nil {
@@ -982,6 +987,16 @@ func (proxy *Proxy) processIncomingQuery(
 	updateMonitoringMetrics(proxy, &pluginsState)
 
 	return response
+}
+
+func (proxy *Proxy) stopMonitoringUI() {
+	proxy.monitoringMu.Lock()
+	proxy.monitoringStopped = true
+	ui := proxy.monitoringInstance
+	proxy.monitoringMu.Unlock()
+	if ui != nil {
+		_ = ui.Stop()
+	}
 }
 
 func NewProxy() *Proxy {

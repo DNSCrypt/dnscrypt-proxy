@@ -268,7 +268,6 @@ func NewSource(
 // PrefetchSources downloads latest versions of given sources, ensuring they have a valid signature before caching
 func PrefetchSources(xTransport *XTransport, sources []*Source) time.Duration {
 	now := getCurrentTime()
-	interval := MinimumPrefetchInterval
 	for _, source := range sources {
 		source.RLock()
 		refresh := source.refresh
@@ -278,13 +277,30 @@ func PrefetchSources(xTransport *XTransport, sources []*Source) time.Duration {
 		}
 		dlog.Debugf("Prefetching [%s]", source.name)
 		if delay, err := source.fetchWithCache(xTransport); err != nil {
-			dlog.Infof("Prefetching [%s] failed: %v, will retry in %v", source.name, err, interval)
+			dlog.Infof("Prefetching [%s] failed: %v, will retry in %v", source.name, err, MinimumPrefetchInterval)
 		} else {
 			dlog.Debugf("Prefetching [%s] succeeded, next update in %v min", source.name, delay)
-			if delay >= MinimumPrefetchInterval && (interval == MinimumPrefetchInterval || interval > delay) {
-				interval = delay
-			}
 		}
+	}
+	now = getCurrentTime()
+	var nextRefresh time.Time
+	for _, source := range sources {
+		source.RLock()
+		refresh := source.refresh
+		source.RUnlock()
+		if refresh.IsZero() {
+			continue
+		}
+		if nextRefresh.IsZero() || refresh.Before(nextRefresh) {
+			nextRefresh = refresh
+		}
+	}
+	if nextRefresh.IsZero() {
+		return MinimumPrefetchInterval
+	}
+	interval := nextRefresh.Sub(now)
+	if interval < MinimumPrefetchInterval {
+		return MinimumPrefetchInterval
 	}
 	return interval
 }

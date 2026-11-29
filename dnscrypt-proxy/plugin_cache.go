@@ -41,7 +41,11 @@ func computeCacheKey(pluginsState *PluginsState, msg *dns.Msg) [32]byte {
 	if pluginsState.dnssec {
 		tmp[4] = 1
 	}
-	if msg.CheckingDisabled {
+	checkingDisabled := msg.CheckingDisabled
+	if pluginsState.questionMsg != nil {
+		checkingDisabled = pluginsState.questionMsg.CheckingDisabled
+	}
+	if checkingDisabled {
 		tmp[4] |= 2
 	}
 	h.Write(tmp[:])
@@ -79,7 +83,7 @@ func (plugin *PluginCache) Reload() error {
 }
 
 func (plugin *PluginCache) Eval(pluginsState *PluginsState, msg *dns.Msg) error {
-	if cachedResponses == nil {
+	if cachedResponses == nil || msg.Opcode != dns.OpcodeQuery {
 		return nil
 	}
 	cacheKey := computeCacheKey(pluginsState, msg)
@@ -134,6 +138,12 @@ func (plugin *PluginCacheResponse) Reload() error {
 }
 
 func (plugin *PluginCacheResponse) Eval(pluginsState *PluginsState, msg *dns.Msg) error {
+	if pluginsState.servedStale {
+		return nil
+	}
+	if msg.Opcode != dns.OpcodeQuery || (pluginsState.questionMsg != nil && pluginsState.questionMsg.Opcode != dns.OpcodeQuery) {
+		return nil
+	}
 	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError && msg.Rcode != dns.RcodeNotAuth {
 		return nil
 	}

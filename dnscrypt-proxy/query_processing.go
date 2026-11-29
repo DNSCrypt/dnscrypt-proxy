@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"math/rand"
 	"net"
 	"time"
@@ -82,17 +84,11 @@ func processDNSCryptQuery(
 		response, err = proxy.exchangeWithTCPServer(serverInfo, sharedKey, encryptedQuery, clientNonce, queryEpoch)
 	}
 
-	// Check for stale response if there was an error
 	if err != nil {
-		if stale, ok := pluginsState.sessionData["stale"]; ok {
-			dlog.Debug("Serving stale response")
-			staleMsg := stale.(*dns.Msg)
-			if packErr := staleMsg.Pack(); packErr == nil {
-				return staleMsg.Data, nil
-			}
-		}
-		// No stale response available; this is a definitive failure
 		serverInfo.noticeFailure(proxy)
+		if stale, ok := serveStale(pluginsState); ok {
+			return stale, nil
+		}
 		if neterr, ok := err.(net.Error); ok && neterr.Timeout() {
 			pluginsState.returnCode = PluginsReturnCodeServerTimeout
 		} else {
@@ -103,6 +99,20 @@ func processDNSCryptQuery(
 	}
 
 	return response, nil
+}
+
+func serveStale(pluginsState *PluginsState) ([]byte, bool) {
+	stale, ok := pluginsState.sessionData["stale"]
+	if !ok {
+		return nil, false
+	}
+	staleMsg := stale.(*dns.Msg)
+	if staleMsg.Pack() != nil {
+		return nil, false
+	}
+	dlog.Debug("Serving stale response")
+	pluginsState.servedStale = true
+	return staleMsg.Data, true
 }
 
 // processDoHQuery - Processes a query using the DoH protocol
@@ -128,17 +138,13 @@ func processDoHQuery(
 		return response, nil
 	}
 
-	// Attempt to serve a stale response as a fallback.
-	if stale, ok := pluginsState.sessionData["stale"]; ok {
-		dlog.Debug("Serving stale response")
-		staleMsg := stale.(*dns.Msg)
-		if packErr := staleMsg.Pack(); packErr == nil {
-			return staleMsg.Data, nil
-		}
-	}
-
-	// No stale response available; this is a definitive failure
 	serverInfo.noticeFailure(proxy)
+	if stale, ok := serveStale(pluginsState); ok {
+		return stale, nil
+	}
+	if err == nil {
+		err = errors.New("TLS handshake not completed")
+	}
 	pluginsState.returnCode = PluginsReturnCodeNetworkError
 	pluginsState.ApplyLoggingPlugins(&proxy.pluginsGlobals)
 	return nil, err
@@ -158,7 +164,6 @@ func refreshODoHKey(proxy *Proxy, serverInfo *ServerInfo, stamp stamps.ServerSta
 	dlog.Infof("Forcing key update for [%v]", serverInfo.Name)
 	if err := proxy.serversInfo.refreshServer(proxy, serverInfo.Name, stamp); err != nil {
 		dlog.Noticef("Key update failed for [%v]", serverInfo.Name)
-		serverInfo.noticeFailure(proxy)
 		return err
 	}
 	success = true
@@ -174,7 +179,9 @@ func processODoHQuery(
 ) ([]byte, error) {
 	tid := TransactionID(query)
 	if len(serverInfo.odohTargetConfigs) == 0 {
-		return nil, nil
+		pluginsState.returnCode = PluginsReturnCodeNotReady
+		pluginsState.ApplyLoggingPlugins(&proxy.pluginsGlobals)
+		return nil, errors.New("No ODoH target configs available")
 	}
 
 	serverInfo.noticeBegin(proxy)
@@ -191,9 +198,16 @@ func processODoHQuery(
 		targetURL = serverInfo.Relay.ODoH.URL
 	}
 
-	responseBody, responseCode, _, _, err := proxy.xTransport.ObliviousDoHQuery(
+	responseBody, responseCode, tls, _, err := proxy.xTransport.ObliviousDoHQuery(
 		serverInfo.useGet, targetURL, odohQuery.odohMessage, proxy.timeout,
 	)
+
+	if (err == nil || responseCode == 401) && serverInfo.Relay != nil && serverInfo.Relay.ODoH != nil && len(serverInfo.Relay.ODoH.Hashes) > 0 {
+		if tls == nil || !tls.HandshakeComplete || !certHashesMatch(tls, serverInfo.Relay.ODoH.Hashes) {
+			dlog.Criticalf("[%s] Relay certificate hash not found", serverInfo.Name)
+			err = errCertHashNotFound
+		}
+	}
 
 	if err == nil && len(responseBody) > 0 && responseCode == 200 {
 		response, err := odohQuery.decryptResponse(responseBody)
@@ -209,7 +223,7 @@ func processODoHQuery(
 		}
 
 		return response, nil
-	} else if responseCode == 401 || (responseCode == 200 && len(responseBody) == 0) {
+	} else if err != errCertHashNotFound && (responseCode == 401 || (err == nil && responseCode == 200 && len(responseBody) == 0)) {
 		dlog.Warnf(
 			"ODoH request for [%v] needs a key refresh via [%v]: HTTP status [%d], response length: %d, transport error: [%v]",
 			serverInfo.Name,
@@ -258,6 +272,9 @@ func processODoHQuery(
 		}
 	}
 
+	if err == nil {
+		err = fmt.Errorf("ODoH request failed with HTTP status %d", responseCode)
+	}
 	pluginsState.returnCode = PluginsReturnCodeNetworkError
 	pluginsState.ApplyLoggingPlugins(&proxy.pluginsGlobals)
 	serverInfo.noticeFailure(proxy)
@@ -294,7 +311,7 @@ func handleDNSExchange(
 		pluginsState.returnCode = PluginsReturnCodeParseError
 		pluginsState.ApplyLoggingPlugins(&proxy.pluginsGlobals)
 		serverInfo.noticeFailure(proxy)
-		return nil, err
+		return nil, errors.New("Invalid DNS response size")
 	}
 
 	return response, nil
@@ -333,15 +350,17 @@ func processPlugins(
 	}
 
 	// Check rcode and handle failures
-	if rcode := Rcode(response); rcode == dns.RcodeServerFailure { // SERVFAIL
-		if pluginsState.dnssec {
-			dlog.Debug("A response had an invalid DNSSEC signature")
+	if !pluginsState.servedStale {
+		if pluginsState.returnCode == PluginsReturnCodeServFail { // SERVFAIL
+			if pluginsState.dnssec {
+				dlog.Debug("A response had an invalid DNSSEC signature")
+			} else {
+				dlog.Infof("A response with status code 2 was received - this is usually a temporary, remote issue with the configuration of the domain name")
+				serverInfo.noticeFailure(proxy)
+			}
 		} else {
-			dlog.Infof("A response with status code 2 was received - this is usually a temporary, remote issue with the configuration of the domain name")
-			serverInfo.noticeFailure(proxy)
+			serverInfo.noticeSuccess(proxy)
 		}
-	} else {
-		serverInfo.noticeSuccess(proxy)
 	}
 
 	return response, nil

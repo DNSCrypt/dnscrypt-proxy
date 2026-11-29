@@ -153,7 +153,8 @@ type DNSCryptRelay struct {
 }
 
 type ODoHRelay struct {
-	URL *url.URL
+	URL    *url.URL
+	Hashes [][]byte
 }
 
 type Relay struct {
@@ -392,20 +393,18 @@ func (serversInfo *ServersInfo) estimatorUpdate(currentActive int) {
 }
 
 func (serversInfo *ServersInfo) sortByRtt() {
-	for i := 1; i < len(serversInfo.inner); i++ {
-		if serversInfo.inner[i-1].rtt.Value() > serversInfo.inner[i].rtt.Value() {
-			serversInfo.inner[i-1], serversInfo.inner[i] = serversInfo.inner[i], serversInfo.inner[i-1]
-		}
-	}
+	sort.SliceStable(serversInfo.inner, func(i, j int) bool {
+		return serversInfo.inner[i].rtt.Value() < serversInfo.inner[j].rtt.Value()
+	})
 }
 
 func (serversInfo *ServersInfo) recoverDormantServers() {
 	if len(serversInfo.inner) <= 1 {
 		return
 	}
-	bestRtt := serversInfo.inner[0].rtt.Value()
+	bestRtt := 0.0
 	for _, server := range serversInfo.inner {
-		if rtt := server.rtt.Value(); rtt > 0 && rtt < bestRtt {
+		if rtt := server.rtt.Value(); rtt > 0 && (bestRtt <= 0 || rtt < bestRtt) {
 			bestRtt = rtt
 		}
 	}
@@ -637,7 +636,7 @@ func findFarthestRoute(proxy *Proxy, name string, relayStamps []stamps.ServerSta
 	if serverAddr == nil {
 		return nil
 	}
-	if len(proxy.serversInfo.registeredRelays) == 0 {
+	if len(relayStamps) == 0 {
 		return nil
 	}
 	bestRelayIdxs := make([]int, 0)
@@ -806,7 +805,8 @@ func route(proxy *Proxy, name string, serverProto stamps.StampProtoType) (*Relay
 		}
 		dlog.Noticef("Anonymizing queries for [%v] via [%v]", name, relayName)
 		return &Relay{Proto: stamps.StampProtoTypeODoHRelay, ODoH: &ODoHRelay{
-			URL: relayURLforTarget,
+			URL:    relayURLforTarget,
+			Hashes: relayCandidateStamp.Hashes,
 		}, Name: relayName}, nil
 	}
 	return nil, fmt.Errorf("Invalid relay set for server [%v]", name)
@@ -1050,7 +1050,7 @@ func fetchDoHServerInfo(proxy *Proxy, name string, stamp stamps.ServerStamp, isN
 		dlog.Info("Webserver returned an unexpected response")
 		return ServerInfo{}, errors.New("Webserver returned an unexpected response")
 	}
-	xrtt := int(rtt.Nanoseconds() / 1000000)
+	xrtt := max(1, int(rtt.Milliseconds()))
 	if isNew {
 		dlog.Noticef("[%s] OK (DoH) - rtt: %dms", name, xrtt)
 	} else {
@@ -1215,41 +1215,28 @@ func _fetchODoHTargetInfo(proxy *Proxy, name string, stamp stamps.ServerStamp, i
 			protocol,
 			tlsCipherSuite,
 		)
+		if tls == nil || !tls.HandshakeComplete {
+			return ServerInfo{}, errors.New("TLS handshake failed")
+		}
 		showCerts := proxy.showCerts
-		found := false
-		var wantedHash [32]byte
-		if tls != nil {
-			for _, cert := range tls.PeerCertificates {
-				h := sha256.Sum256(cert.RawTBSCertificate)
-				if showCerts {
-					dlog.Noticef("Advertised relay cert: [%s] [%x]", cert.Subject, h)
-				} else {
-					dlog.Debugf("Advertised relay cert: [%s] [%x]", cert.Subject, h)
-				}
-				for _, hash := range stamp.Hashes {
-					if len(hash) == len(wantedHash) {
-						copy(wantedHash[:], hash)
-						if h == wantedHash {
-							found = true
-							break
-						}
-					}
-				}
-				if found {
-					break
-				}
+		for _, cert := range tls.PeerCertificates {
+			h := sha256.Sum256(cert.RawTBSCertificate)
+			if showCerts {
+				dlog.Noticef("Advertised relay cert: [%s] [%x]", cert.Subject, h)
+			} else {
+				dlog.Debugf("Advertised relay cert: [%s] [%x]", cert.Subject, h)
 			}
-			if !found && len(stamp.Hashes) > 0 {
-				dlog.Criticalf("[%s] Certificate hash [%x] not found", name, wantedHash)
-				return ServerInfo{}, fmt.Errorf("Certificate hash not found")
-			}
+		}
+		if relayHashes := relay.ODoH.Hashes; len(relayHashes) > 0 && !certHashesMatch(tls, relayHashes) {
+			dlog.Criticalf("[%s] Certificate hash %x not found", name, relayHashes)
+			return ServerInfo{}, errCertHashNotFound
 		}
 		if len(serverResponse) < MinDNSPacketSize || len(serverResponse) > MaxDNSPacketSize ||
 			serverResponse[0] != 0xca || serverResponse[1] != 0xfe || serverResponse[4] != 0x00 || serverResponse[5] != 0x01 {
 			dlog.Info("Webserver returned an unexpected response")
 			return ServerInfo{}, errors.New("Webserver returned an unexpected response")
 		}
-		xrtt := int(rtt.Nanoseconds() / 1000000)
+		xrtt := max(1, int(rtt.Milliseconds()))
 		if isNew {
 			dlog.Noticef("[%s] OK (ODoH) - rtt: %dms", name, xrtt)
 		} else {
@@ -1304,8 +1291,8 @@ func (serverInfo *ServerInfo) noticeSuccess(proxy *Proxy) {
 	now := time.Now()
 	proxy.serversInfo.Lock()
 	elapsed := now.Sub(serverInfo.lastActionTS)
-	elapsedMs := elapsed.Nanoseconds() / 1000000
-	if elapsedMs > 0 && elapsed < proxy.timeout {
+	if elapsed > 0 && elapsed < proxy.timeout {
+		elapsedMs := max(1, int(elapsed.Milliseconds()))
 		serverInfo.rtt.Add(float64(elapsedMs))
 	}
 	proxy.serversInfo.Unlock()

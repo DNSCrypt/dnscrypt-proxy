@@ -499,4 +499,31 @@ func TestPrefetchSources(t *testing.T) {
 	}
 }
 
+func TestPrefetchSourcesWaitsForEarliestRefresh(t *testing.T) {
+	oldNow := timeNow
+	defer func() { timeNow = oldNow }()
+	base := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	timeNow = func() time.Time { return base }
+
+	xt := NewXTransport()
+	in20m := &Source{name: "in20m", refresh: base.Add(20 * time.Minute)}
+	in72h := &Source{name: "in72h", refresh: base.Add(72 * time.Hour)}
+	if got := PrefetchSources(xt, []*Source{in72h, in20m}); got != 20*time.Minute {
+		t.Errorf("PrefetchSources = %v, want 20m, when the next source is due in 20m", got)
+	}
+
+	// A failed download must be retried soon, even if the other sources aren't due for a while.
+	failed := &Source{
+		name:          "failed",
+		urls:          []*url.URL{},
+		cacheFile:     filepath.Join(t.TempDir(), "failed.md"),
+		cacheTTL:      72 * time.Hour,
+		prefetchDelay: 72 * time.Hour,
+		refresh:       base,
+	}
+	if got := PrefetchSources(xt, []*Source{failed, in20m}); got != MinimumPrefetchInterval {
+		t.Errorf("PrefetchSources = %v, want %v, after a failed download", got, MinimumPrefetchInterval)
+	}
+}
+
 func TestMain(m *testing.M) { check.TestMain(m) }
