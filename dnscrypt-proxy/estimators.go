@@ -41,7 +41,7 @@ func (questionSizeEstimator *QuestionSizeEstimator) adjust(packetSize int) {
 	questionSizeEstimator.Lock()
 	questionSizeEstimator.ewma.Add(float64(packetSize))
 	ma, minQuestionSize := int(questionSizeEstimator.ewma.Value()), questionSizeEstimator.minQuestionSize
-	if ma > InitialMinQuestionSize && ma < minQuestionSize/2 {
+	if minQuestionSize > InitialMinQuestionSize && ma < minQuestionSize/2 {
 		questionSizeEstimator.minQuestionSize = Max(InitialMinQuestionSize, minQuestionSize/2)
 	}
 	questionSizeEstimator.Unlock()

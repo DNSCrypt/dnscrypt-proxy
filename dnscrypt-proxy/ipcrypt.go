@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -70,6 +71,9 @@ func NewIPCryptConfig(keyHex string, algorithm string) (*IPCryptConfig, error) {
 		// Prefix-preserving encryption
 		if len(key) != 32 {
 			return nil, fmt.Errorf("ipcrypt-pfx requires a 32-byte (64 hex chars) key, got %d bytes", len(key))
+		}
+		if subtle.ConstantTimeCompare(key[:16], key[16:32]) == 1 {
+			return nil, fmt.Errorf("ipcrypt-pfx requires the two 16-byte halves of the key to be different")
 		}
 
 	default:

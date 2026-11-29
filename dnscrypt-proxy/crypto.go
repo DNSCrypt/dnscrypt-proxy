@@ -68,7 +68,7 @@ func ComputeSharedKey(
 		var err error
 		sharedKey, err = xsecretbox.SharedKey(*secretKey, *serverPk)
 		if err != nil {
-			dlog.Criticalf("[%v] Weak XChaCha20 public key", providerName)
+			dlog.Criticalf("[%v] Weak XChaCha20 public key", *providerName)
 			if _, err := crypto_rand.Read(sharedKey[:]); err != nil {
 				dlog.Fatal(err)
 			}
@@ -76,7 +76,7 @@ func ComputeSharedKey(
 	} else {
 		box.Precompute(&sharedKey, serverPk, secretKey)
 		if subtle.ConstantTimeCompare(sharedKey[:], xsalsa20WeakSharedKey[:]) == 1 {
-			dlog.Criticalf("[%v] Weak XSalsa20 public key", providerName)
+			dlog.Criticalf("[%v] Weak XSalsa20 public key", *providerName)
 			if _, err := crypto_rand.Read(sharedKey[:]); err != nil {
 				dlog.Fatal(err)
 			}
@@ -180,7 +180,7 @@ func (proxy *Proxy) Encrypt(
 		var xPublicKey [PublicKeySize]byte
 		curve25519.ScalarBaseMult(&xPublicKey, &ephSk)
 		publicKey = &xPublicKey
-		xsharedKey := ComputeSharedKey(serverInfo.CryptoConstruction, &ephSk, &serverInfo.ServerPk, nil)
+		xsharedKey := ComputeSharedKey(serverInfo.CryptoConstruction, &ephSk, &serverInfo.ServerPk, &serverInfo.Name)
 		sharedKey = &xsharedKey
 	} else {
 		proxy.cryptoKeyMu.RLock()

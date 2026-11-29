@@ -302,3 +302,13 @@ func TestExtractClientIPStrEncrypted(t *testing.T) {
 		})
 	}
 }
+
+func TestIPCryptPfxRejectsEqualKeyHalves(t *testing.T) {
+	a, b := "0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210"
+	if _, err := NewIPCryptConfig(a+a, "ipcrypt-pfx"); err == nil {
+		t.Error("ipcrypt-pfx accepted a key made of two identical halves")
+	}
+	if _, err := NewIPCryptConfig(a+b, "ipcrypt-pfx"); err != nil {
+		t.Errorf("ipcrypt-pfx rejected a valid key: %v", err)
+	}
+}

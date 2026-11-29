@@ -43,13 +43,23 @@ func validateResponseForQuery(query, response *dns.Msg) error {
 	if query == nil || response == nil {
 		return errors.New("Missing query or response")
 	}
+	if err := validateResponseHeader(query, response); err != nil {
+		return err
+	}
+	return validateResponseQuestion(query, response)
+}
+
+func validateResponseHeader(query, response *dns.Msg) error {
 	if !response.Response {
 		return errors.New("response bit is not set")
 	}
 	if response.ID != query.ID {
 		return fmt.Errorf("response ID mismatch: %d != %d", response.ID, query.ID)
 	}
-	return validateResponseQuestion(query, response)
+	if response.Opcode != query.Opcode {
+		return fmt.Errorf("response opcode mismatch: %d != %d", response.Opcode, query.Opcode)
+	}
+	return nil
 }
 
 func EmptyResponseFromMessage(srcMsg *dns.Msg) *dns.Msg {
@@ -397,43 +407,35 @@ func DNSExchange(
 		var err error
 		options := 0
 
-		for tries := range maxTries {
-			if tryFragmentsSupport {
-				queryCopy := cloneMsg(query)
-				queryCopy.ID += uint16(options)
-				go func(query *dns.Msg, delay time.Duration) {
-					time.Sleep(delay)
-					option := DNSExchangeResponse{err: errors.New("Canceled")}
-					select {
-					case <-cancelChannel:
-					default:
-						option = _dnsExchange(proxy, proto, query, serverAddress, relay, certProbePaddedLen)
-					}
-					option.fragmentsBlocked = false
-					option.priority = 0
-					channel <- option
-				}(queryCopy, time.Duration(200*tries)*time.Millisecond)
-				options++
-			}
+		launch := func(delay time.Duration, paddedLen int, fragmentsBlocked bool) {
 			queryCopy := cloneMsg(query)
 			queryCopy.ID += uint16(options)
-			delay := time.Duration(250*tries) * time.Millisecond
-			if tryFragmentsSupport {
-				delay += 250 * time.Millisecond
-			}
-			go func(query *dns.Msg, delay time.Duration) {
+			options++
+			go func() {
 				time.Sleep(delay)
 				option := DNSExchangeResponse{err: errors.New("Canceled")}
 				select {
 				case <-cancelChannel:
 				default:
-					option = _dnsExchange(proxy, proto, query, serverAddress, relay, certProbeFragmentsBlockedLen)
+					option = _dnsExchange(proxy, proto, queryCopy, serverAddress, relay, paddedLen)
 				}
-				option.fragmentsBlocked = true
+				option.fragmentsBlocked = fragmentsBlocked
 				option.priority = 0
 				channel <- option
-			}(queryCopy, delay)
-			options++
+			}()
+		}
+		for tries := range maxTries {
+			// Only UDP can be blocking fragments.
+			if proto != "udp" || tryFragmentsSupport {
+				launch(time.Duration(200*tries)*time.Millisecond, certProbePaddedLen, false)
+			}
+			if proto == "udp" {
+				delay := time.Duration(250*tries) * time.Millisecond
+				if tryFragmentsSupport {
+					delay += 250 * time.Millisecond
+				}
+				launch(delay, certProbeFragmentsBlockedLen, true)
+			}
 		}
 		var bestOption *DNSExchangeResponse
 		for i := 0; i < options; i++ {

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +57,7 @@ func resolveQuery(server string, qName string, qType uint16, sendClientSubnet bo
 	for range 3 {
 		msg.ID = dns.ID()
 		msg.Data = nil // Clear packed data so Exchange will re-pack with new ID
+		transport.ReadTimeout = readTimeout
 		ctx, cancel := context.WithTimeout(context.Background(), readTimeout)
 		response, rtt, err := client.Exchange(ctx, msg, "udp", server)
 		cancel()
@@ -80,12 +82,13 @@ func Resolve(server string, name string, singleResolver bool) {
 	}
 
 	host, port := ExtractHostAndPort(server, 53)
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	if host == "0.0.0.0" {
 		host = "127.0.0.1"
-	} else if host == "[::]" {
-		host = "[::1]"
+	} else if host == "::" {
+		host = "::1"
 	}
-	server = fmt.Sprintf("%s:%d", host, port)
+	server = net.JoinHostPort(host, strconv.Itoa(port))
 
 	fmt.Printf("Resolving [%s] using %s port %d\n\n", name, host, port)
 	name = fqdn(name)

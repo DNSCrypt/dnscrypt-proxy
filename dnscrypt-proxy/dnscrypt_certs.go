@@ -155,27 +155,6 @@ func FetchCurrentDNSCryptCert(
 			dlog.Warnf("[%v] certificate has invalid time range: start >= end (%v >= %v)", *serverName, tsBegin, tsEnd)
 			continue
 		}
-		ttl := tsEnd - tsBegin
-		if ttl > 86400*7 {
-			dlog.Infof(
-				"[%v] the key validity period for this server is excessively long (%d days), significantly reducing reliability and forward security.",
-				*serverName,
-				ttl/86400,
-			)
-			daysLeft := (tsEnd - now) / 86400
-			if daysLeft < 1 {
-				dlog.Criticalf(
-					"[%v] certificate will expire today -- Switch to a different resolver as soon as possible",
-					*serverName,
-				)
-			} else if daysLeft <= 7 {
-				dlog.Warnf("[%v] certificate is about to expire -- if you don't manage this server, tell the server operator about it", *serverName)
-			} else if daysLeft <= 30 {
-				dlog.Infof("[%v] certificate will expire in %d days", *serverName, daysLeft)
-			} else {
-				dlog.Debugf("[%v] certificate still valid for %d days", *serverName, daysLeft)
-			}
-		}
 		if !proxy.certIgnoreTimestamp {
 			if now > tsEnd || now < tsBegin {
 				dlog.Debugf(
@@ -186,6 +165,34 @@ func FetchCurrentDNSCryptCert(
 					tsEnd,
 				)
 				continue
+			}
+		}
+		ttl := tsEnd - tsBegin
+		if ttl > 86400*7 {
+			dlog.Infof(
+				"[%v] the key validity period for this server is excessively long (%d days), significantly reducing reliability and forward security.",
+				*serverName,
+				ttl/86400,
+			)
+			if now > tsEnd {
+				dlog.Criticalf(
+					"[%v] certificate has already expired -- Switch to a different resolver as soon as possible",
+					*serverName,
+				)
+			} else {
+				daysLeft := (tsEnd - now) / 86400
+				if daysLeft < 1 {
+					dlog.Criticalf(
+						"[%v] certificate will expire today -- Switch to a different resolver as soon as possible",
+						*serverName,
+					)
+				} else if daysLeft <= 7 {
+					dlog.Warnf("[%v] certificate is about to expire -- if you don't manage this server, tell the server operator about it", *serverName)
+				} else if daysLeft <= 30 {
+					dlog.Infof("[%v] certificate will expire in %d days", *serverName, daysLeft)
+				} else {
+					dlog.Debugf("[%v] certificate still valid for %d days", *serverName, daysLeft)
+				}
 			}
 		}
 		if serial < highestSerial {
@@ -234,5 +241,5 @@ func FetchCurrentDNSCryptCert(
 	if certInfo.CryptoConstruction == UndefinedConstruction {
 		return certInfo, 0, fragmentsBlocked, errors.New("No usable certificate found")
 	}
-	return certInfo, int(rtt.Nanoseconds() / 1000000), fragmentsBlocked, nil
+	return certInfo, max(1, int(rtt.Milliseconds())), fragmentsBlocked, nil
 }
