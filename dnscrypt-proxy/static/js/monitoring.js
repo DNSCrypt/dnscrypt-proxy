@@ -1,3 +1,5 @@
+let reloadTimer = null;
+
 // Error handling function with fallback to static content
 function handleError(error) {
     console.error('Error:', error);
@@ -52,13 +54,15 @@ function handleError(error) {
             }
         }
 
-        // Schedule a page reload after 10 seconds
-        setTimeout(function() {
-            if (!document.hidden) { // Only reload if the page is visible
-                console.log('Auto-reloading page after error...');
-                window.location.reload();
-            }
-        }, 10000);
+        if (!reloadTimer) {
+            reloadTimer = setTimeout(function() {
+                reloadTimer = null;
+                if (!document.hidden) { // Only reload if the page is visible
+                    console.log('Auto-reloading page after error...');
+                    window.location.reload();
+                }
+            }, 10000);
+        }
     } catch (e) {
         console.error('Failed to update error message:', e);
     }
@@ -78,6 +82,11 @@ function safeUpdateDashboard(data) {
         if (data.type === 'pong') {
             console.log('Received pong message');
             return;
+        }
+
+        if (reloadTimer) {
+            clearTimeout(reloadTimer);
+            reloadTimer = null;
         }
 
         console.log('Updating dashboard with data');

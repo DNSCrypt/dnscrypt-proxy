@@ -2,18 +2,23 @@ package main
 
 import (
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"html"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unsafe"
 
 	"codeberg.org/miekg/dns"
 	"github.com/gorilla/websocket"
@@ -36,7 +41,15 @@ type MonitoringUIConfig struct {
 	PrometheusPath     string `toml:"prometheus_path"`       // Path for Prometheus metrics endpoint (default: /metrics)
 }
 
-const maxTopDomains = 1000
+const (
+	maxTopDomains    = 1000
+	qpsWindowSeconds = 5
+)
+
+type qpsBucket struct {
+	sec   int64
+	count uint64
+}
 
 // MetricsCollector - Collects and stores metrics for the monitoring UI
 type MetricsCollector struct {
@@ -49,9 +62,7 @@ type MetricsCollector struct {
 
 	startTime          time.Time
 	totalQueries       uint64
-	queriesPerSecond   float64
-	lastQueriesCount   uint64
-	lastQueriesTime    time.Time
+	qpsBuckets         [qpsWindowSeconds]qpsBucket
 	cacheHits          uint64
 	cacheMisses        uint64
 	blockCount         uint64
@@ -61,8 +72,9 @@ type MetricsCollector struct {
 	serverResponseTime map[string]uint64
 	serverQueryCount   map[string]uint64
 	topDomains         map[string]uint64
-	recentQueries      []QueryLogEntry
-	maxRecentQueries   int
+	recentQueries      []QueryLogEntry // ring buffer
+	recentHead         int
+	recentCount        int
 	maxMemoryBytes     int64
 	currentMemoryBytes int64
 	privacyLevel       int
@@ -72,6 +84,7 @@ type MetricsCollector struct {
 	cachedMetrics   map[string]any
 	cacheLastUpdate time.Time
 	cacheTTL        time.Duration
+	cacheGeneration uint64
 
 	// Prometheus metrics (optional)
 	prometheusEnabled bool
@@ -92,52 +105,115 @@ type QueryLogEntry struct {
 	CacheHit     bool      `json:"cache_hit"`
 }
 
-// EstimateMemoryUsage estimates the memory usage of a QueryLogEntry in bytes
-func (q *QueryLogEntry) EstimateMemoryUsage() int64 {
-	// Base struct size + string content lengths
-	return int64(88 + // approximate struct overhead
-		len(q.ClientIP) +
+const queryLogSlotBytes = int64(unsafe.Sizeof(QueryLogEntry{}))
+
+func (q *QueryLogEntry) StringMemoryUsage() int64 {
+	return int64(len(q.ClientIP) +
 		len(q.Domain) +
 		len(q.Type) +
 		len(q.ResponseCode) +
 		len(q.Server))
 }
 
+// EstimateMemoryUsage estimates the memory usage of a QueryLogEntry in bytes
+func (q *QueryLogEntry) EstimateMemoryUsage() int64 {
+	return queryLogSlotBytes + q.StringMemoryUsage()
+}
+
 type resolverSnapshot struct {
-	name          string
-	proto         string
-	total         uint64
-	failed        uint64
-	success       float64
-	avgObservedMs float64
-	lastUpdate    time.Time
-	lastAction    time.Time
-	status        string
-	score         float64
-	ageSeconds    float64
+	name           string
+	proto          string
+	total          uint64
+	failed         uint64
+	success        float64
+	avgObservedMs  float64
+	hasAvgObserved bool
+	lastUpdate     time.Time
+	lastAction     time.Time
+	status         string
+	score          float64
+	ageSeconds     float64
+}
+
+type wsClient struct {
+	conn      *websocket.Conn
+	send      chan *websocket.PreparedMessage
+	pongCh    chan struct{}
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func (c *wsClient) close() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		// Skip the TLS close notification, which can block on a client that stopped reading.
+		nc := c.conn.NetConn()
+		if tc, ok := nc.(*tls.Conn); ok {
+			nc = tc.NetConn()
+		}
+		_ = nc.Close()
+		_ = c.conn.Close()
+	})
+}
+
+func (c *wsClient) enqueue(pm *websocket.PreparedMessage) {
+	select {
+	case c.send <- pm:
+	default:
+		// Drop an unread older snapshot.
+		select {
+		case <-c.send:
+		default:
+		}
+		select {
+		case c.send <- pm:
+		default:
+		}
+	}
 }
 
 // MonitoringUI - Handles the monitoring UI
 type MonitoringUI struct {
 	config           MonitoringUIConfig
 	metricsCollector *MetricsCollector
+	lifecycleMu      sync.Mutex
 	httpServer       *http.Server
 	upgrader         websocket.Upgrader
-	clients          map[*websocket.Conn]bool
+	clients          map[*wsClient]struct{}
 	clientsMutex     sync.Mutex
+	stopped          bool
+	stopCh           chan struct{}
 	proxy            *Proxy
 
-	// Mutex for all WebSocket write operations to prevent races
-	writesMutex sync.Mutex
-
 	// WebSocket broadcast rate limiting
-	broadcastMutex    sync.Mutex
-	lastBroadcast     time.Time
+	broadcastCh       chan struct{}
 	broadcastMinDelay time.Duration
-	pendingBroadcast  bool
 
 	// Prometheus metrics
 	prometheusPath string
+}
+
+func validatePrometheusPath(p string) error {
+	if len(p) == 0 || !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("invalid prometheus_path %q: must start with '/'", p)
+	}
+	if strings.ContainsAny(p, "%?#") || strings.Contains(p, "//") {
+		return fmt.Errorf("invalid prometheus_path %q: must be a clean, unescaped path without query or fragment", p)
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("invalid prometheus_path %q: must not contain dot segments", p)
+		}
+	}
+	for _, r := range p {
+		if unicode.IsSpace(r) || r == '{' || r == '}' {
+			return fmt.Errorf("invalid prometheus_path %q: contains disallowed character %q", p, r)
+		}
+	}
+	if p == "/" || p == "/api/metrics" || p == "/api/ws" || p == "/static" || strings.HasPrefix(p, "/static/") {
+		return fmt.Errorf("invalid prometheus_path %q: conflicts with built-in monitoring UI route", p)
+	}
+	return nil
 }
 
 // NewMonitoringUI - Creates a new monitoring UI
@@ -158,6 +234,12 @@ func NewMonitoringUI(proxy *Proxy) *MonitoringUI {
 	if maxMemoryMB <= 0 {
 		maxMemoryMB = 1
 	}
+	maxMemoryBytes := int64(maxMemoryMB) * 1024 * 1024
+	const estimatedEntryBytes = queryLogSlotBytes + 128 // with room for the strings
+	ringCap := maxEntries
+	if maxByMem := int(maxMemoryBytes / estimatedEntryBytes); maxByMem < ringCap {
+		ringCap = maxByMem
+	}
 
 	// Initialize metrics collector
 	metricsCollector := &MetricsCollector{
@@ -166,10 +248,9 @@ func NewMonitoringUI(proxy *Proxy) *MonitoringUI {
 		serverResponseTime: make(map[string]uint64),
 		serverQueryCount:   make(map[string]uint64),
 		topDomains:         make(map[string]uint64),
-		recentQueries:      make([]QueryLogEntry, 0, maxEntries),
-		maxRecentQueries:   maxEntries,
-		maxMemoryBytes:     int64(maxMemoryMB * 1024 * 1024),
-		currentMemoryBytes: 0,
+		recentQueries:      make([]QueryLogEntry, ringCap),
+		maxMemoryBytes:     maxMemoryBytes,
+		currentMemoryBytes: int64(ringCap) * queryLogSlotBytes,
 		privacyLevel:       proxy.monitoringUI.PrivacyLevel,
 		// Initialize caching with 1 second TTL
 		cacheTTL:      time.Second,
@@ -201,8 +282,10 @@ func NewMonitoringUI(proxy *Proxy) *MonitoringUI {
 				return originURL.Scheme == requestScheme(r) && strings.EqualFold(originURL.Host, r.Host)
 			},
 		},
-		clients: make(map[*websocket.Conn]bool),
-		proxy:   proxy,
+		clients:     make(map[*wsClient]struct{}),
+		stopCh:      make(chan struct{}),
+		broadcastCh: make(chan struct{}, 1),
+		proxy:       proxy,
 		// Initialize broadcast rate limiting with 100ms minimum delay
 		broadcastMinDelay: 100 * time.Millisecond,
 		// Initialize Prometheus path
@@ -221,6 +304,16 @@ func (ui *MonitoringUI) Start() error {
 		return nil
 	}
 
+	if (ui.config.TLSCertificate != "") != (ui.config.TLSKey != "") {
+		return errors.New("both tls_certificate and tls_key must be set to enable TLS for the monitoring UI")
+	}
+
+	if ui.metricsCollector.prometheusEnabled {
+		if err := validatePrometheusPath(ui.prometheusPath); err != nil {
+			return err
+		}
+	}
+
 	// Setup HTTP server
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", ui.handleRoot)
@@ -235,22 +328,32 @@ func (ui *MonitoringUI) Start() error {
 		dlog.Debugf("Prometheus metrics endpoint enabled at %s", ui.prometheusPath)
 	}
 
-	ui.httpServer = &http.Server{
+	ui.lifecycleMu.Lock()
+	if ui.httpServer != nil || ui.stopped {
+		ui.lifecycleMu.Unlock()
+		return nil
+	}
+
+	srv := &http.Server{
 		Addr:         ui.config.ListenAddress,
 		Handler:      ui.basicAuthMiddleware(mux),
 		ReadTimeout:  10 * time.Second,
 		WriteTimeout: 10 * time.Second,
 	}
+	ui.httpServer = srv
+	ui.lifecycleMu.Unlock()
+
+	go ui.broadcastLoop()
 
 	// Start HTTP server
 	go func() {
 		var err error
 		if ui.config.TLSCertificate != "" && ui.config.TLSKey != "" {
 			dlog.Noticef("Starting monitoring UI on https://%s", ui.config.ListenAddress)
-			err = ui.httpServer.ListenAndServeTLS(ui.config.TLSCertificate, ui.config.TLSKey)
+			err = srv.ListenAndServeTLS(ui.config.TLSCertificate, ui.config.TLSKey)
 		} else {
 			dlog.Noticef("Starting monitoring UI on http://%s", ui.config.ListenAddress)
-			err = ui.httpServer.ListenAndServe()
+			err = srv.ListenAndServe()
 		}
 		if err != nil && err != http.ErrServerClosed {
 			dlog.Errorf("Monitoring UI server error: %v", err)
@@ -262,6 +365,20 @@ func (ui *MonitoringUI) Start() error {
 
 // Stop - Stops the monitoring UI
 func (ui *MonitoringUI) Stop() error {
+	ui.lifecycleMu.Lock()
+	defer ui.lifecycleMu.Unlock()
+	if ui.stopped {
+		return nil
+	}
+	close(ui.stopCh)
+	ui.clientsMutex.Lock()
+	ui.stopped = true
+	clients := slices.Collect(maps.Keys(ui.clients))
+	clear(ui.clients)
+	ui.clientsMutex.Unlock()
+	for _, c := range clients {
+		c.close()
+	}
 	if ui.httpServer != nil {
 		return ui.httpServer.Close()
 	}
@@ -281,19 +398,12 @@ func (ui *MonitoringUI) UpdateMetrics(pluginsState PluginsState, msg *dns.Msg) {
 	mc.countersMutex.Lock()
 	mc.totalQueries++
 
-	// Update queries per second
-	elapsed := now.Sub(mc.lastQueriesTime).Seconds()
-	if elapsed >= 1.0 || mc.lastQueriesTime.IsZero() {
-		if mc.lastQueriesTime.IsZero() {
-			// First query, initialize
-			mc.lastQueriesTime = now
-			mc.lastQueriesCount = 0
-			mc.queriesPerSecond = 0
-		} else {
-			mc.queriesPerSecond = float64(mc.totalQueries-mc.lastQueriesCount) / elapsed
-			mc.lastQueriesCount = mc.totalQueries
-			mc.lastQueriesTime = now
-		}
+	sec := now.Unix()
+	idx := ((sec % qpsWindowSeconds) + qpsWindowSeconds) % qpsWindowSeconds
+	if mc.qpsBuckets[idx].sec != sec {
+		mc.qpsBuckets[idx] = qpsBucket{sec: sec, count: 1}
+	} else {
+		mc.qpsBuckets[idx].count++
 	}
 
 	// Update cache hits/misses
@@ -319,9 +429,6 @@ func (ui *MonitoringUI) UpdateMetrics(pluginsState PluginsState, msg *dns.Msg) {
 	}
 	mc.countersMutex.Unlock()
 
-	// Invalidate cache since counters changed
-	mc.invalidateCache()
-
 	// Update query types - separate lock
 	if msg != nil && len(msg.Question) > 0 {
 		question := msg.Question[0]
@@ -338,13 +445,15 @@ func (ui *MonitoringUI) UpdateMetrics(pluginsState PluginsState, msg *dns.Msg) {
 	}
 
 	// Update response time - back to counters lock
-	responseTime := time.Since(pluginsState.requestStart).Milliseconds()
-
-	// Cap at timeout to handle system sleep/suspend
-	maxResponseTime := pluginsState.timeout.Milliseconds()
-	if responseTime > maxResponseTime {
-		responseTime = maxResponseTime
+	elapsedDuration := time.Since(pluginsState.requestStart)
+	if elapsedDuration < 0 {
+		elapsedDuration = 0
 	}
+	// Cap at timeout to handle system sleep/suspend
+	if pluginsState.timeout > 0 && elapsedDuration > pluginsState.timeout {
+		elapsedDuration = pluginsState.timeout
+	}
+	responseTime := elapsedDuration.Milliseconds()
 	mc.countersMutex.Lock()
 	mc.responseTimeSum += uint64(responseTime)
 	mc.responseTimeCount++
@@ -413,45 +522,63 @@ func (ui *MonitoringUI) UpdateMetrics(pluginsState PluginsState, msg *dns.Msg) {
 		}
 
 		entry := QueryLogEntry{
-			Timestamp: now,
-			ClientIP:  clientIP,
-			// HTML escape only the fields that will be displayed in web UI
-			Domain:       html.EscapeString(pluginsState.qName),
-			Type:         qType,      // DNS types are safe, no escaping needed
-			ResponseCode: returnCode, // DNS response codes are safe, no escaping needed
+			Timestamp:    now,
+			ClientIP:     clientIP,
+			Domain:       pluginsState.qName,
+			Type:         qType,
+			ResponseCode: returnCode,
 			ResponseTime: responseTime,
-			Server:       html.EscapeString(pluginsState.serverName),
+			Server:       pluginsState.serverName,
 			CacheHit:     pluginsState.cacheHit,
 		}
 
 		mc.queryLogMutex.Lock()
-		entrySize := entry.EstimateMemoryUsage()
-
-		// Check if adding this entry would exceed memory limit
-		if mc.currentMemoryBytes+entrySize > mc.maxMemoryBytes {
-			// Remove oldest entries until we have enough space
-			for len(mc.recentQueries) > 0 && mc.currentMemoryBytes+entrySize > mc.maxMemoryBytes {
-				oldEntry := mc.recentQueries[0]
-				mc.recentQueries = mc.recentQueries[1:]
-				mc.currentMemoryBytes -= oldEntry.EstimateMemoryUsage()
+		ringCap := len(mc.recentQueries)
+		entryStrBytes := entry.StringMemoryUsage()
+		backingBytes := int64(ringCap) * queryLogSlotBytes
+		if ringCap > 0 && backingBytes+entryStrBytes <= mc.maxMemoryBytes {
+			for mc.recentCount > 0 && (mc.recentCount >= ringCap || mc.currentMemoryBytes+entryStrBytes > mc.maxMemoryBytes) {
+				oldEntry := mc.recentQueries[mc.recentHead]
+				mc.recentQueries[mc.recentHead] = QueryLogEntry{}
+				mc.recentHead = (mc.recentHead + 1) % ringCap
+				mc.recentCount--
+				mc.currentMemoryBytes -= oldEntry.StringMemoryUsage()
 			}
-		}
-
-		mc.recentQueries = append(mc.recentQueries, entry)
-		mc.currentMemoryBytes += entrySize
-
-		// Also enforce the max entries limit
-		if len(mc.recentQueries) > mc.maxRecentQueries {
-			oldEntry := mc.recentQueries[0]
-			mc.recentQueries = mc.recentQueries[1:]
-			mc.currentMemoryBytes -= oldEntry.EstimateMemoryUsage()
+			tail := (mc.recentHead + mc.recentCount) % ringCap
+			mc.recentQueries[tail] = entry
+			mc.recentCount++
+			mc.currentMemoryBytes += entryStrBytes
 		}
 
 		mc.queryLogMutex.Unlock()
 	}
 
+	// After all the updates, so that a snapshot taken mid-update doesn't stay cached.
+	mc.invalidateCache()
+
 	// Broadcast updates to WebSocket clients (rate limited)
 	ui.scheduleBroadcast()
+}
+
+func (mc *MetricsCollector) sampleQPSLocked(now time.Time) float64 {
+	sec := now.Unix()
+	var sum uint64
+	for _, b := range mc.qpsBuckets {
+		if b.sec > 0 && sec-b.sec >= 0 && sec-b.sec < qpsWindowSeconds {
+			sum += b.count
+		}
+	}
+	if sum == 0 {
+		return 0
+	}
+	window := float64(qpsWindowSeconds-1) + float64(now.Nanosecond())/1e9
+	if elapsed := now.Sub(mc.startTime).Seconds(); elapsed < window {
+		window = elapsed
+	}
+	if window < 1.0 {
+		window = 1.0
+	}
+	return float64(sum) / window
 }
 
 func (mc *MetricsCollector) pruneTopDomainsLocked() {
@@ -480,9 +607,10 @@ func (mc *MetricsCollector) generatePrometheusMetrics() string {
 		return ""
 	}
 
+	now := time.Now()
 	mc.countersMutex.RLock()
 	totalQueries := mc.totalQueries
-	queriesPerSecond := mc.queriesPerSecond
+	queriesPerSecond := mc.sampleQPSLocked(now)
 	cacheHits := mc.cacheHits
 	cacheMisses := mc.cacheMisses
 	blockCount := mc.blockCount
@@ -578,7 +706,7 @@ func (mc *MetricsCollector) generatePrometheusMetrics() string {
 
 	// Add memory usage metrics if available
 	mc.queryLogMutex.RLock()
-	queryLogEntries := len(mc.recentQueries)
+	queryLogEntries := mc.recentCount
 	memoryUsage := mc.currentMemoryBytes
 	mc.queryLogMutex.RUnlock()
 
@@ -819,25 +947,37 @@ func (mc *MetricsCollector) collectSourceRefresh() []map[string]any {
 // invalidateCache - Marks the cache as stale (call when data changes)
 func (mc *MetricsCollector) invalidateCache() {
 	mc.cacheMutex.Lock()
+	mc.cacheGeneration++
 	mc.cacheLastUpdate = time.Time{} // Zero time to force refresh
 	mc.cacheMutex.Unlock()
 }
 
 // GetMetrics - Returns the current metrics
 func (mc *MetricsCollector) GetMetrics() map[string]any {
-	// Check cache first
+	now := time.Now()
 	mc.cacheMutex.RLock()
-	if time.Since(mc.cacheLastUpdate) < mc.cacheTTL && mc.cachedMetrics != nil {
-		cached := mc.cachedMetrics
-		mc.cacheMutex.RUnlock()
-		return cached
-	}
+	gen := mc.cacheGeneration
+	cached := mc.cachedMetrics
+	fresh := cached != nil && time.Since(mc.cacheLastUpdate) < mc.cacheTTL
 	mc.cacheMutex.RUnlock()
+	if fresh {
+		// A cached nonzero rate goes stale as soon as traffic stops.
+		cachedQPS, _ := cached["queries_per_second"].(float64)
+		if cachedQPS == 0 {
+			return cached
+		}
+		mc.countersMutex.RLock()
+		currentQPS := mc.sampleQPSLocked(now)
+		mc.countersMutex.RUnlock()
+		if currentQPS > 0 {
+			return cached
+		}
+	}
 
 	// Read basic counters first
 	mc.countersMutex.RLock()
 	totalQueries := mc.totalQueries
-	queriesPerSecond := mc.queriesPerSecond
+	queriesPerSecond := mc.sampleQPSLocked(now)
 	cacheHits := mc.cacheHits
 	cacheMisses := mc.cacheMisses
 	blockCount := mc.blockCount
@@ -865,13 +1005,13 @@ func (mc *MetricsCollector) GetMetrics() map[string]any {
 	// Update resolver snapshots with observed average response times.
 	mc.serverMutex.RLock()
 	for server, count := range mc.serverQueryCount {
-		avgTime := float64(0)
 		if count > 0 {
-			avgTime = float64(mc.serverResponseTime[server]) / float64(count)
-		}
-		if snapshot, ok := resolverIndex[server]; ok {
-			snapshot.avgObservedMs = avgTime
-			resolverIndex[server] = snapshot
+			avgTime := float64(mc.serverResponseTime[server]) / float64(count)
+			if snapshot, ok := resolverIndex[server]; ok {
+				snapshot.avgObservedMs = avgTime
+				snapshot.hasAvgObserved = true
+				resolverIndex[server] = snapshot
+			}
 		}
 	}
 	mc.serverMutex.RUnlock()
@@ -910,7 +1050,7 @@ func (mc *MetricsCollector) GetMetrics() map[string]any {
 		count := 0
 		for _, dc := range domainCounts {
 			topDomainsList = append(topDomainsList, map[string]any{
-				"domain": html.EscapeString(dc.domain),
+				"domain": dc.domain,
 				"count":  dc.count,
 			})
 			count++
@@ -959,8 +1099,11 @@ func (mc *MetricsCollector) GetMetrics() map[string]any {
 
 	// Read recent queries with its own lock
 	mc.queryLogMutex.RLock()
-	recentQueries := make([]QueryLogEntry, len(mc.recentQueries))
-	copy(recentQueries, mc.recentQueries)
+	recentQueries := make([]QueryLogEntry, mc.recentCount)
+	ringCap := len(mc.recentQueries)
+	for i := 0; i < mc.recentCount; i++ {
+		recentQueries[i] = mc.recentQueries[(mc.recentHead+i)%ringCap]
+	}
 	mc.queryLogMutex.RUnlock()
 
 	resolverHealth := make([]map[string]any, 0, len(resolverSnapshots))
@@ -974,7 +1117,7 @@ func (mc *MetricsCollector) GetMetrics() map[string]any {
 			"failed_queries": snapshot.failed,
 			"score":          snapshot.score,
 		}
-		if snapshot.avgObservedMs > 0 {
+		if snapshot.hasAvgObserved {
 			entry["avg_response_ms"] = snapshot.avgObservedMs
 		}
 		if snapshot.ageSeconds >= 0 {
@@ -1011,10 +1154,12 @@ func (mc *MetricsCollector) GetMetrics() map[string]any {
 		"generated_at":       generatedAt,
 	}
 
-	// Cache the computed metrics
+	// Only cache it if no update finished in the meantime.
 	mc.cacheMutex.Lock()
-	mc.cachedMetrics = metrics
-	mc.cacheLastUpdate = generatedAt
+	if mc.cacheGeneration == gen {
+		mc.cachedMetrics = metrics
+		mc.cacheLastUpdate = generatedAt
+	}
 	mc.cacheMutex.Unlock()
 
 	return metrics
@@ -1053,44 +1198,11 @@ func setStaticCacheHeaders(w http.ResponseWriter, maxAge int) {
 	w.Header().Set("Expires", time.Now().Add(time.Duration(maxAge)*time.Second).Format(http.TimeFormat))
 }
 
-// handleTestQuery - Handles test query requests for debugging
-func (ui *MonitoringUI) handleTestQuery(w http.ResponseWriter, r *http.Request) {
-	// Test queries modify state - no cache
-	setDynamicCacheHeaders(w)
-
-	// Create a fake DNS message
-	msg := dns.NewMsg("test.example.com.", dns.TypeA)
-
-	// Create a fake plugin state
-	testStart := time.Now().Add(-10 * time.Millisecond)
-	pluginsState := PluginsState{
-		qName:        "test.example.com",
-		serverName:   "cloudflare",
-		clientProto:  "udp",
-		questionMsg:  msg,
-		cacheHit:     false,
-		requestStart: testStart,
-	}
-
-	// Update metrics
-	ui.UpdateMetrics(pluginsState, msg)
-
-	// Return success
-	w.Header().Set("Content-Type", "text/plain")
-	w.Write([]byte("Test query added"))
-}
-
 // handleRoot - Handles the root path
 func (ui *MonitoringUI) handleRoot(w http.ResponseWriter, r *http.Request) {
 	// Handle preflight OPTIONS request
 	if r.Method == "OPTIONS" {
 		w.WriteHeader(http.StatusOK)
-		return
-	}
-
-	// Test function to add a fake query for debugging
-	if r.URL.Query().Get("test") == "1" {
-		ui.handleTestQuery(w, r)
 		return
 	}
 
@@ -1134,6 +1246,53 @@ func (ui *MonitoringUI) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	w.Write(jsonData)
 }
 
+const (
+	wsReadLimit      = 4096
+	wsPongWait       = 120 * time.Second
+	wsPingPeriod     = 50 * time.Second
+	wsWriteWait      = 5 * time.Second
+	wsIdleTickPeriod = 2 * time.Second
+)
+
+func (ui *MonitoringUI) removeClient(client *wsClient) {
+	ui.clientsMutex.Lock()
+	delete(ui.clients, client)
+	ui.clientsMutex.Unlock()
+	client.close()
+}
+
+func (ui *MonitoringUI) wsWriteLoop(client *wsClient) {
+	pingTicker := time.NewTicker(wsPingPeriod)
+	defer func() {
+		pingTicker.Stop()
+		ui.removeClient(client)
+	}()
+
+	for {
+		select {
+		case <-client.done:
+			return
+		case pm := <-client.send:
+			_ = client.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+			if err := client.conn.WritePreparedMessage(pm); err != nil {
+				dlog.Debugf("WebSocket write error: %v", err)
+				return
+			}
+		case <-client.pongCh:
+			_ = client.conn.SetWriteDeadline(time.Now().Add(wsWriteWait))
+			if err := client.conn.WriteJSON(map[string]string{"type": "pong"}); err != nil {
+				dlog.Warnf("Error sending pong: %v", err)
+				return
+			}
+		case <-pingTicker.C:
+			if err := client.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsWriteWait)); err != nil {
+				dlog.Debugf("WebSocket ping error: %v", err)
+				return
+			}
+		}
+	}
+}
+
 // handleWebSocket - Handles WebSocket connections
 func (ui *MonitoringUI) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Handle preflight OPTIONS request
@@ -1148,41 +1307,42 @@ func (ui *MonitoringUI) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Register the client
+	client := &wsClient{
+		conn:   conn,
+		send:   make(chan *websocket.PreparedMessage, 1),
+		pongCh: make(chan struct{}, 1),
+		done:   make(chan struct{}),
+	}
+
+	// Queue it before registering, so that broadcasts can only replace it with newer data.
+	if pm, err := ui.metricsMessage(); err == nil {
+		client.enqueue(pm)
+	}
+
 	ui.clientsMutex.Lock()
-	ui.clients[conn] = true
-	ui.clientsMutex.Unlock()
-
-	// Send initial metrics
-	ui.writesMutex.Lock()
-	conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	err = conn.WriteJSON(ui.metricsCollector.GetMetrics())
-	ui.writesMutex.Unlock()
-
-	if err != nil {
-		dlog.Warnf("WebSocket initial write error: %v", err)
-		conn.Close()
-		ui.clientsMutex.Lock()
-		delete(ui.clients, conn)
+	if ui.stopped {
 		ui.clientsMutex.Unlock()
+		client.close()
 		return
 	}
+	ui.clients[client] = struct{}{}
+	ui.clientsMutex.Unlock()
+
+	go ui.wsWriteLoop(client)
 
 	// Handle client messages and disconnection
 	go func() {
 		defer func() {
-			ui.clientsMutex.Lock()
-			delete(ui.clients, conn)
-			ui.clientsMutex.Unlock()
-			conn.Close()
+			ui.removeClient(client)
 			dlog.Debugf("WebSocket connection closed and cleaned up")
 		}()
 
+		conn.SetReadLimit(wsReadLimit)
 		// Set up ping/pong handlers for keep-alive (using WebSocket protocol level)
-		conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 		conn.SetPongHandler(func(string) error {
 			dlog.Debugf("Received pong from client")
-			conn.SetReadDeadline(time.Now().Add(120 * time.Second))
+			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 			return nil
 		})
 
@@ -1196,25 +1356,15 @@ func (ui *MonitoringUI) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 				}
 				break
 			}
+			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 
 			// Handle ping message from client (application level)
 			if msgType, ok := msg["type"].(string); ok && msgType == "ping" {
 				dlog.Debugf("Received ping message from client")
-
-				// Send pong response and updated metrics
-				ui.writesMutex.Lock()
-				conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if err := conn.WriteJSON(map[string]string{"type": "pong"}); err != nil {
-					ui.writesMutex.Unlock()
-					dlog.Warnf("Error sending pong: %v", err)
-					break
+				select {
+				case client.pongCh <- struct{}{}:
+				default:
 				}
-
-				conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if err := conn.WriteJSON(ui.metricsCollector.GetMetrics()); err != nil {
-					dlog.Warnf("Error sending metrics after ping: %v", err)
-				}
-				ui.writesMutex.Unlock()
 			}
 		}
 	}()
@@ -1278,57 +1428,72 @@ func (ui *MonitoringUI) basicAuthMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// scheduleBroadcast - Rate-limited scheduling of WebSocket broadcasts
 func (ui *MonitoringUI) scheduleBroadcast() {
-	ui.broadcastMutex.Lock()
-	defer ui.broadcastMutex.Unlock()
+	select {
+	case ui.broadcastCh <- struct{}{}:
+	default:
+	}
+}
 
-	now := time.Now()
-	timeSinceLastBroadcast := now.Sub(ui.lastBroadcast)
+func (ui *MonitoringUI) broadcastLoop() {
+	idleTicker := time.NewTicker(wsIdleTickPeriod)
+	defer idleTicker.Stop()
 
-	if timeSinceLastBroadcast >= ui.broadcastMinDelay {
-		// Enough time has passed, broadcast immediately
-		ui.lastBroadcast = now
-		ui.pendingBroadcast = false
-		go ui.broadcastMetrics()
-	} else {
-		// Too soon, schedule a delayed broadcast if not already pending
-		if !ui.pendingBroadcast {
-			ui.pendingBroadcast = true
-			delay := ui.broadcastMinDelay - timeSinceLastBroadcast
-			go func() {
-				time.Sleep(delay)
-				ui.broadcastMutex.Lock()
-				if ui.pendingBroadcast {
-					ui.lastBroadcast = time.Now()
-					ui.pendingBroadcast = false
-					ui.broadcastMutex.Unlock()
-					ui.broadcastMetrics()
-				} else {
-					ui.broadcastMutex.Unlock()
+	var lastBroadcast time.Time
+	for {
+		select {
+		case <-ui.stopCh:
+			return
+		case <-ui.broadcastCh:
+			if wait := ui.broadcastMinDelay - time.Since(lastBroadcast); wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-ui.stopCh:
+					timer.Stop()
+					return
+				case <-timer.C:
 				}
-			}()
+			}
+			// This update covers the requests that came in while we waited.
+			select {
+			case <-ui.broadcastCh:
+			default:
+			}
+			ui.broadcastMetrics()
+			lastBroadcast = time.Now()
+		case <-idleTicker.C:
+			if time.Since(lastBroadcast) >= wsIdleTickPeriod {
+				ui.broadcastMetrics()
+				lastBroadcast = time.Now()
+			}
 		}
 	}
 }
 
 // broadcastMetrics - Broadcasts metrics to all connected WebSocket clients
 func (ui *MonitoringUI) broadcastMetrics() {
-	metrics := ui.metricsCollector.GetMetrics()
-
-	ui.writesMutex.Lock()
-	defer ui.writesMutex.Unlock()
-
 	ui.clientsMutex.Lock()
-	defer ui.clientsMutex.Unlock()
-
-	for client := range ui.clients {
-		client.SetWriteDeadline(time.Now().Add(5 * time.Second))
-		err := client.WriteJSON(metrics)
-		if err != nil {
-			dlog.Debugf("WebSocket write error: %v", err)
-			client.Close()
-			delete(ui.clients, client)
-		}
+	if len(ui.clients) == 0 {
+		ui.clientsMutex.Unlock()
+		return
 	}
+	clients := slices.Collect(maps.Keys(ui.clients))
+	ui.clientsMutex.Unlock()
+
+	pm, err := ui.metricsMessage()
+	if err != nil {
+		dlog.Debugf("Unable to prepare the metrics for broadcast: %v", err)
+		return
+	}
+	for _, client := range clients {
+		client.enqueue(pm)
+	}
+}
+
+func (ui *MonitoringUI) metricsMessage() (*websocket.PreparedMessage, error) {
+	jsonData, err := json.Marshal(ui.metricsCollector.GetMetrics())
+	if err != nil {
+		return nil, err
+	}
+	return websocket.NewPreparedMessage(websocket.TextMessage, jsonData)
 }
