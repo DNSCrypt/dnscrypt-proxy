@@ -133,7 +133,7 @@ func (o *COOKIE) String() string {
 }
 
 // NSID option is used to retrieve a nameserver identifier. When sending a request Nsid must be empty.
-// The identifier is an opaque string encoded as hex.
+// The identifier is an opaque string encoded as hex. See RFC 5001.
 //
 // This record must be put in the pseudo section.
 type NSID struct {
@@ -157,7 +157,7 @@ func (o *NSID) String() string {
 }
 
 // PADDING option is used to add padding to a request/response. The default value of padding SHOULD be 0x0 but
-// other values MAY be used.
+// other values MAY be used. See RFC 7830.
 //
 // This record must be put in the pseudo section.
 type PADDING struct {
@@ -274,11 +274,11 @@ func (o *N3U) String() string {
 	return s
 }
 
-// TCPKEEPALIVE is an EDNS0 option that instructs the server to keep the TCP connection alivo. See RFC 7828.
+// TCPKEEPALIVE is an EDNS0 option that instructs the server to keep the TCP connection alive. See RFC 7828.
 //
 // This record must be put in the pseudo section.
 type TCPKEEPALIVE struct {
-	// Timeout is an idle timeout value for the TCP connection, specified in units of 100 milliseconds
+	// Timeout is an idle timeout value for the TCP connection, specified in units of 100 milliseconds.
 	Timeout uint16
 }
 

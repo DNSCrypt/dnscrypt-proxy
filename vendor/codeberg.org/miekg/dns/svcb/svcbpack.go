@@ -1,8 +1,6 @@
 package svcb
 
 import (
-	"slices"
-
 	"codeberg.org/miekg/dns/internal/pack"
 	"codeberg.org/miekg/dns/internal/unpack"
 	"codeberg.org/miekg/dns/pkg/dnsnet"
@@ -33,13 +31,13 @@ func Unpack(s *dnsnet.String) ([]Pair, error) {
 }
 
 func Pack(pairs []Pair, msg []byte, off int) (off1 int, err error) {
-	pairs = slices.Clone(pairs)
-	prev := KeyReserved
+	prev := KeyMandatory // 0
 	for _, pair := range pairs {
 		key := PairToKey(pair)
-		if key == prev {
-			return len(msg), pack.Errorf("repeated SVCB keys are not allowed")
+		if key < prev {
+			return len(msg), pack.Errorf("SVCB pairs must be in ascending order")
 		}
+
 		prev = key
 		off, err = _pack(pair, msg, off)
 		if err != nil {

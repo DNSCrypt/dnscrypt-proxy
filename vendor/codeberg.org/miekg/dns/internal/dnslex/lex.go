@@ -1,8 +1,9 @@
 package dnslex
 
 import (
-	"bufio"
+	"bytes"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -52,18 +53,26 @@ type Lexer struct {
 	line   int
 	column int
 	brace  uint8
-	keys   uint8 // bit0: kQuote, bit1: kSpace, bit2: kCommt, bit3: kRRtype, bit4: kOwner, bit5: kNextL, bit6: kEol
+	keys   uint8 // bit0: kQuote, bit1: kSpace, bit2: kCommt, bit3: kRRtype, bit4: kOwner, bit5: kNextL, bit6: kEol, bit7: kJoin
 	tok    []byte
 
-	br      io.ByteReader
+	r       io.Reader
+	buf     []byte // chunk read from r, buf[pos:end] is not consumed yet
+	pos     int
+	end     int
+	bufErr  error // error r returned together with buf, it becomes readErr once buf is consumed
 	readErr error
 
 	// Current or peek token.
 	l       Lex
-	cachedL *Lex // used when finding a token, but delaying it's return.
+	cachedL Lex  // used when finding a token, but delaying it's return.
+	cached  bool // cachedL is active.
 
 	stringToType  map[string]uint16
 	stringToClass map[string]uint16
+
+	owner  string      // the previous owner name
+	tokens *[64]string // the strings of TTL, class and type tokens we returned, see [Lexer.token], nil for short inputs.
 }
 
 // Key bit definitions.
@@ -75,6 +84,7 @@ const (
 	kOwner
 	kNextL
 	kEOL
+	kJoin
 )
 
 func (zl *Lexer) SetKey(key uint8)   { zl.keys |= key }
@@ -90,22 +100,60 @@ func (zl *Lexer) SetType() {
 	zl.SetKey(kRRtype)
 }
 
+// Join makes the lexer return what is left of the rdata as a single token, without the white space in it.
+// This is for the last field of an RR that may be split up, like the base64 of a signature or a key.
+func (zl *Lexer) Join() {
+	if zl.Key(kOwner) { // the newline is already seen, there is nothing left
+		return
+	}
+	zl.SetKey(kJoin)
+}
+
 // New returns a pointer to a new Lexer.
 func New(r io.Reader, StringToType, StringToClass map[string]uint16) *Lexer {
-	br, ok := r.(io.ByteReader)
-	if !ok {
-		br = bufio.NewReaderSize(r, 1024)
+	size := 4096
+	if l, ok := r.(interface{ Len() int }); ok { // short input, i.e. a single RR from a string, check if we have Len - which a string has for instance.
+		size = min(max(l.Len(), 1), size)
 	}
-
 	zl := &Lexer{
-		br:            br,
+		r:             r,
+		buf:           make([]byte, size),
 		tok:           make([]byte, 512),
 		line:          1,
 		stringToType:  StringToType,
 		stringToClass: StringToClass,
 	}
 	zl.SetKey(kOwner)
+	if size == 4096 { // not worth it for a single RR
+		zl.tokens = new([64]string)
+	}
 	return zl
+}
+
+// token returns zl.tok as a string, for the tokens between the owner name and the rdata: the TTL, class and
+// type. A zone only has a few distinct ones, so we keep the strings we made, at an index derived from their
+// contents, and return such a string again when the token is equal to it, instead of allocating a new one.
+func (zl *Lexer) token() string {
+	n := len(zl.tok)
+	if zl.tokens == nil || n == 0 {
+		return string(zl.tok)
+	}
+	// A cheap index: the length, and the first, middle and last byte.
+	// This is your typical multiply with primes to get a unique number.
+	i := uint(n)*131 + uint(zl.tok[0])*31 + uint(zl.tok[n/2])*7 + uint(zl.tok[n-1])
+	s := &zl.tokens[i%uint(len(zl.tokens))]
+	if *s != string(zl.tok) { // this comparison does not allocate
+		*s = string(zl.tok)
+	}
+	return *s
+}
+
+// Exact makes the lexer consume no more of an [io.ByteReader] than the tokens it returns, by reading a single
+// byte at a time. Without it the lexer reads ahead. It must be called before the first token is read.
+func (zl *Lexer) Exact() {
+	if _, ok := zl.r.(io.ByteReader); ok {
+		zl.buf = zl.buf[:1]
+	}
 }
 
 func (zl *Lexer) Err() error {
@@ -116,17 +164,49 @@ func (zl *Lexer) Err() error {
 	return zl.readErr
 }
 
+// Failed returns the [Error] token the lexer stopped on, and true. If the lexer has not seen an error, false
+// is returned. The lexer returns this token only once from Next, this is for when that one was not looked at.
+func (zl *Lexer) Failed() (Lex, bool) { return zl.l, zl.l.Value == Error }
+
+// plain are the bytes that have no special meaning for the lexer, they are just added to the token.
+var plain = func() (t [256]bool) {
+	for i := range t {
+		t[i] = true
+	}
+	for _, c := range []byte(" \t;\r\n\\\"()") {
+		t[c] = false
+	}
+	return t
+}()
+
+// skipComment skips what is left of a comment in the current chunk, up to the newline that ends it. It
+// returns the column we are then at.
+func (zl *Lexer) skipComment() int {
+	n := bytes.IndexByte(zl.buf[zl.pos:zl.end], '\n')
+	if n < 0 {
+		n = zl.end - zl.pos
+	}
+	zl.pos += n
+	zl.column += n
+	return zl.column
+}
+
 // readByte returns the next byte from the input.
 func (zl *Lexer) readByte() (byte, bool) {
 	if zl.readErr != nil {
 		return 0, false
 	}
 
-	c, err := zl.br.ReadByte()
-	if err != nil {
-		zl.readErr = err
-		return 0, false
+	for zl.pos == zl.end { // read the next chunk
+		if zl.bufErr != nil {
+			zl.readErr = zl.bufErr
+			return 0, false
+		}
+		zl.pos = 0
+		zl.end, zl.bufErr = zl.r.Read(zl.buf)
 	}
+	c := zl.buf[zl.pos]
+	zl.pos++
 
 	// delay the newline handling until the next token is delivered,
 	// fixes off-by-one errors when reporting a parse error.
@@ -160,7 +240,7 @@ func (zl *Lexer) Peek() Lex {
 
 	if zl.Key(kNextL) {
 		// Cache l. Next returns zl.cachedL then zl.l.
-		zl.cachedL = &l
+		zl.cachedL, zl.cached = l, true
 		return l
 	}
 
@@ -172,9 +252,9 @@ func (zl *Lexer) Peek() Lex {
 func (zl *Lexer) Next() (Lex, bool) {
 	l := &zl.l
 	switch {
-	case zl.cachedL != nil:
-		l, zl.cachedL = zl.cachedL, nil
-		return *l, true
+	case zl.cached:
+		zl.cached = false
+		return zl.cachedL, true
 	case zl.Key(kNextL):
 		zl.ClearKey(kNextL)
 		return *l, true
@@ -197,23 +277,27 @@ func (zl *Lexer) Next() (Lex, bool) {
 				continue
 			}
 
-			if zl.Key(kCommt) {
+			if zl.Key(kCommt | kJoin) {
 				continue
 			}
 
 			var retL Lex
 			if len(zl.tok) > 0 {
 				if zl.Key(kOwner) {
-
-					l.Token = string(zl.tok)
+					// Consecutive RRs often have the same owner name, use the string we already have.
+					if zl.owner != string(zl.tok) { // this comparison does not allocate
+						zl.owner = string(zl.tok)
+					}
+					l.Token = zl.owner
 					l.Value = directive(l.Token)
 
 					retL = *l
 				} else {
 					l.Value = String
-					l.Token = string(zl.tok)
-
-					if !zl.Key(kRRtype) {
+					if zl.Key(kRRtype) {
+						l.Token = string(zl.tok)
+					} else {
+						l.Token = zl.token()
 						zl.typeOrCodeOrClass(l)
 					}
 					retL = *l
@@ -248,11 +332,12 @@ func (zl *Lexer) Next() (Lex, bool) {
 
 			zl.SetKey(kCommt)
 
-			if len(zl.tok) > 0 {
+			if len(zl.tok) > 0 && !(zl.Key(kJoin) && zl.brace > 0) {
 				l.Value = String
 				l.Token = string(zl.tok)
 				return *l, true
 			}
+			l.Column = zl.skipComment()
 		case '\r':
 			escape = false
 
@@ -272,9 +357,9 @@ func (zl *Lexer) Next() (Lex, bool) {
 
 			if zl.Key(kCommt) {
 				zl.ClearKey(kCommt)
-				zl.ClearKey(kRRtype)
 
 				if zl.brace == 0 {
+					zl.ClearKey(kRRtype | kJoin)
 					zl.SetKey(kOwner)
 
 					l.Value = Newline
@@ -301,7 +386,7 @@ func (zl *Lexer) Next() (Lex, bool) {
 				l.Value = Newline
 				l.Token = "\n"
 
-				zl.ClearKey(kRRtype)
+				zl.ClearKey(kRRtype | kJoin)
 				zl.SetKey(kOwner)
 
 				if retL.Value != EOF { // not empty
@@ -399,6 +484,21 @@ func (zl *Lexer) Next() (Lex, bool) {
 			if !zl.Key(kCommt) {
 				zl.tok = append(zl.tok, x)
 				zl.ClearKey(kSpace)
+				// Take the ordinary bytes that follow in one go, instead of one per loop.
+				b := zl.buf[zl.pos:zl.end]
+				n := 0
+				for n+4 <= len(b) && plain[b[n]] && plain[b[n+1]] && plain[b[n+2]] && plain[b[n+3]] {
+					n += 4
+				}
+				for n < len(b) && plain[b[n]] {
+					n++
+				}
+				zl.tok = append(zl.tok, b[:n]...)
+				zl.pos += n
+				zl.column += n
+				l.Column = zl.column
+			} else {
+				l.Column = zl.skipComment()
 			}
 		}
 	}
@@ -421,20 +521,26 @@ func (zl *Lexer) Next() (Lex, bool) {
 		return *l, true
 	}
 
+	if zl.Key(kQuote) {
+		l.Token = "unbalanced quote"
+		l.Value = Error
+		return *l, true
+	}
+
 	return Lex{Value: EOF}, false
 }
 
 // Extract the class number from CLASSxx
 func classToInt(token string) (uint16, bool) {
 	class, err := strconv.Atoi(token[5:])
-	return uint16(class), err == nil && class >= 0
+	return uint16(class), err == nil && class >= 0 && class <= math.MaxUint16
 }
 
 // Extract the rr number from TYPExxx. There is no length check, it is assumed the caller has checked the
 // prefix is at least "TYPE" (4)
 func TypeToInt(token string) (uint16, bool) {
 	typ, err := strconv.Atoi(token[4:])
-	return uint16(typ), err == nil && typ >= 0
+	return uint16(typ), err == nil && typ >= 0 && typ <= math.MaxUint16
 }
 
 // Discard discards the rest of the "line".

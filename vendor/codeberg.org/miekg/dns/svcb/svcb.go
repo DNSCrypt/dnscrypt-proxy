@@ -28,6 +28,8 @@ const (
 	KeyReserved uint16 = 65535
 )
 
+const key = "key"
+
 // Pair defines a key=value pair for the SVCB RR type. An SVCB RR can have multiple pairs appended to it.
 // The numerical key code is derived from the type, see [PairToKey].
 type Pair interface {
@@ -45,7 +47,7 @@ func KeyToString(k uint16) string {
 	if s, ok := keyToString[k]; ok {
 		return s
 	}
-	return "key" + strconv.Itoa(int(k))
+	return key + strconv.Itoa(int(k))
 }
 
 var keyToString = map[uint16]string{
@@ -65,11 +67,14 @@ func StringToKey(s string) uint16 {
 	if k, ok := stringToKey[s]; ok {
 		return k
 	}
-	if strings.HasPrefix(s, "key") {
-		k, _ := strconv.Atoi(s[3:])
-		return uint16(k)
+	if !strings.HasPrefix(s, key) {
+		return KeyReserved
 	}
-	return KeyReserved
+	k, err := strconv.Atoi(s[3:])
+	if err != nil {
+		return KeyReserved
+	}
+	return uint16(k)
 }
 
 var stringToKey = reverse.Map(keyToString)
@@ -155,6 +160,9 @@ func (s *MANDATORY) String() string {
 	str := make([]string, len(s.Key))
 	for i, e := range s.Key {
 		str[i] = KeyToString(e)
+		if e == KeyReserved { // has no name
+			str[i] = key + "65535"
+		}
 	}
 	return strings.Join(str, ",")
 }
