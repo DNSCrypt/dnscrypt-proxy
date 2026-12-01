@@ -13,7 +13,8 @@ import (
 
 // Keys as defined in the DELEG draft.
 const (
-	KeyServerIPv4 uint16 = iota + 1
+	KeyMandatory uint16 = iota
+	KeyServerIPv4
 	KeyServerIPv6
 	KeyServerName
 	KeyIncludeDelegParam
@@ -42,6 +43,7 @@ func KeyToString(k uint16) string {
 }
 
 var keyToString = map[uint16]string{
+	KeyMandatory:         "mandatory",
 	KeyServerIPv4:        "server-ipv4",
 	KeyServerIPv6:        "server-ipv6",
 	KeyServerName:        "server-name",
@@ -53,11 +55,15 @@ func StringToKey(s string) uint16 {
 	if k, ok := stringToKey[s]; ok {
 		return k
 	}
-	if strings.HasPrefix(s, "key") {
-		k, _ := strconv.Atoi(s[3:])
-		return uint16(k)
+	if !strings.HasPrefix(s, "key") {
+		return KeyReserved
 	}
-	return KeyReserved
+
+	k, err := strconv.Atoi(s[3:])
+	if err != nil {
+		return KeyReserved
+	}
+	return uint16(k)
 }
 
 var stringToKey = reverse.Map(keyToString)
@@ -65,6 +71,8 @@ var stringToKey = reverse.Map(keyToString)
 // KeyToInfo convert the key value to a Info.
 func KeyToInfo(k uint16) func() Info {
 	switch k {
+	case KeyMandatory:
+		return func() Info { return new(MANDATORY) }
 	case KeyServerIPv4:
 		return func() Info { return new(SERVERIPV4) }
 	case KeyServerIPv6:
@@ -81,6 +89,8 @@ func KeyToInfo(k uint16) func() Info {
 // InfoToKey is the reverse of KeyToInfo.
 func InfoToKey(i Info) uint16 {
 	switch i.(type) {
+	case *MANDATORY:
+		return KeyMandatory
 	case *SERVERIPV4:
 		return KeyServerIPv4
 	case *SERVERIPV6:
@@ -92,6 +102,22 @@ func InfoToKey(i Info) uint16 {
 	}
 	return KeyReserved
 }
+
+// MANDATORY info adds to required keys that must be interpreted for the RR
+// to be functional. See Section 2.
+type MANDATORY struct {
+	Key []uint16
+}
+
+func (s *MANDATORY) String() string {
+	str := make([]string, len(s.Key))
+	for i, e := range s.Key {
+		str[i] = KeyToString(e)
+	}
+	return strings.Join(str, ",")
+}
+
+func (s *MANDATORY) Len() int { return tlv + 2*len(s.Key) }
 
 // SERVERNAME info add nameserver hosts names to the DELEG RR.
 type SERVERNAME struct {
@@ -155,6 +181,7 @@ func (s *SERVERIPV6) String() string {
 
 const tlv = 4
 
+func (s *MANDATORY) Clone() Info         { return &MANDATORY{slices.Clone(s.Key)} }
 func (s *SERVERIPV4) Clone() Info        { return &SERVERIPV4{slices.Clone(s.IPs)} }
 func (s *SERVERIPV6) Clone() Info        { return &SERVERIPV6{slices.Clone(s.IPs)} }
 func (s *SERVERNAME) Clone() Info        { return &SERVERNAME{slices.Clone(s.Hostnames)} }

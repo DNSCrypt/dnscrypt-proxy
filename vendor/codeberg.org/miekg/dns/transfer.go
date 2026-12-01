@@ -192,10 +192,6 @@ func (c *Client) transferInAXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 		}
 
 		tsigOptions.TimersOnly = true
-		if t != nil {
-			// r must have tsig, otherwise errored out above
-			tsigOptions.RequestMAC = isTSIG(r).MAC
-		}
 	}
 }
 
@@ -227,6 +223,7 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 			if errors.Is(err, io.EOF) {
 				return
 			}
+			ch <- &Envelope{Error: err}
 			return
 		}
 		if err := ctx.Err(); err != nil {
@@ -256,6 +253,14 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 			return
 		}
 
+		// This must be done before we act on the contents of r, the "up to date" return below sends an Envelope without an error.
+		if options != nil && options.TSIGSigner != nil && t != nil { // Original request had tsig, so we need to check that.
+			if err := TSIGVerify(r, options.TSIGSigner, &tsigOptions); err != nil {
+				ch <- &Envelope{Answer: r.Answer, Error: err}
+				return
+			}
+		}
+
 		// On first loop first be need to see a SOA RR and check that with the request serial.
 		if !tsigOptions.TimersOnly {
 			if len(r.Answer) == 0 {
@@ -279,13 +284,6 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 			}
 		}
 
-		if options != nil && options.TSIGSigner != nil && t != nil { // Original request had tsig, so we need to check that.
-			if err := TSIGVerify(r, options.TSIGSigner, &tsigOptions); err != nil {
-				ch <- &Envelope{Answer: r.Answer, Error: err}
-				return
-			}
-		}
-
 		ch <- &Envelope{Answer: r.Answer}
 
 		// On the first message, skip index 0 (the opening SOA) — it is not the
@@ -306,10 +304,6 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 		}
 
 		tsigOptions.TimersOnly = true
-		if t != nil {
-			// r must have tsig, otherwise errored out above
-			tsigOptions.RequestMAC = isTSIG(r).MAC
-		}
 	}
 }
 
@@ -331,19 +325,27 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 //	close(env)
 //
 // The server is responsible for sending the correct sequence of RRs through the channel env.
+// When TransferOut returns an error the transfer has failed, and anything still sent on env is discarded
+// until env is closed.
 // If the clients's transport is nil [NewDefaultTransport] will be set and used.
 func (c *Client) TransferOut(w ResponseWriter, r *Msg, env <-chan *Envelope, options *TransferOption) (err error) {
+	defer func() {
+		if err == nil {
+			return // env was read until it was closed
+		}
+		// Drain env so the sender does not block on it. This is done in the background, as the caller needs
+		// the error now to be able to tell the sender to stop.
+		go func() {
+			for range env {
+			}
+		}()
+	}()
 	if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
 		return &Error{err: "bad network"}
 	}
 	if c.Transport == nil {
 		c.Transport = NewTransport()
 	}
-	defer func() {
-		// drain channel reads
-		for range env {
-		}
-	}()
 
 	tsigOptions := TSIGOption{}
 	t := isTSIG(r)
