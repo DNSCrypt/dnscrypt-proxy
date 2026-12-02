@@ -104,8 +104,6 @@ func (c *Client) TransferInWithConn(ctx context.Context, m *Msg, conn net.Conn, 
 
 func (c *Client) transferInAXFR(ctx context.Context, m *Msg, ch chan<- *Envelope, conn net.Conn, options *TransferOption) {
 	defer func() {
-		// First close the connection, then the channel. This allows functions blocked on the channel to
-		// assume that the connection is closed and no further operations are pending when they resume.
 		conn.Close()
 		close(ch)
 	}()
@@ -156,6 +154,13 @@ func (c *Client) transferInAXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 			return
 		}
 
+		if options != nil && options.TSIGSigner != nil && t != nil {
+			if err := TSIGVerify(r, options.TSIGSigner, &tsigOptions); err != nil {
+				ch <- &Envelope{Answer: r.Answer, Error: err}
+				return
+			}
+		}
+
 		// On first loop first be need to see a SOA RR.
 		if !tsigOptions.TimersOnly {
 			if len(r.Answer) == 0 {
@@ -164,13 +169,6 @@ func (c *Client) transferInAXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 			}
 			if _, ok := r.Answer[0].(*SOA); !ok {
 				ch <- &Envelope{Error: ErrSOA}
-				return
-			}
-		}
-
-		if options != nil && options.TSIGSigner != nil && t != nil { // Original request had tsig, so we need to check that.
-			if err := TSIGVerify(r, options.TSIGSigner, &tsigOptions); err != nil {
-				ch <- &Envelope{Answer: r.Answer, Error: err}
 				return
 			}
 		}
@@ -192,10 +190,6 @@ func (c *Client) transferInAXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 		}
 
 		tsigOptions.TimersOnly = true
-		if t != nil {
-			// r must have tsig, otherwise errored out above
-			tsigOptions.RequestMAC = isTSIG(r).MAC
-		}
 	}
 }
 
@@ -215,18 +209,20 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 	// serial is the serial of the first SOA, it used to determine when we seen all the RRs.
 	serial := uint32(0)
 	// assume incremental transfer, which implies seeing the 2n SOA with serial 'serial',
-	expectSOA := 1 // we ignore the first one and assume we get an axfr instead of ixfr, if the first msg indicates we do ifxr with +1 this.
+	expectSOA := 1 // we ignore the first one and assume we get an axfr instead of ixfr, if the second RR indicates we do ifxr with +1 this.
+	// second is true until we have seen the second RR of the transfer, which may come in a later message than the first SOA.
+	second := true
 
 	r := &Msg{}
 	for {
 		r.Options = MsgOptionUnpackHeader
 		conn.SetReadDeadline(time.Now().Add(c.ReadTimeout))
 		if _, err := io.Copy(r, conn); err != nil {
-			// the response writer or actual conn is closed, just return, or some other error, we may
-			// not be sure someone is still listening on this channel.
+			// See transferInAXFR
 			if errors.Is(err, io.EOF) {
 				return
 			}
+			ch <- &Envelope{Error: err}
 			return
 		}
 		if err := ctx.Err(); err != nil {
@@ -256,6 +252,13 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 			return
 		}
 
+		if options != nil && options.TSIGSigner != nil && t != nil {
+			if err := TSIGVerify(r, options.TSIGSigner, &tsigOptions); err != nil {
+				ch <- &Envelope{Answer: r.Answer, Error: err}
+				return
+			}
+		}
+
 		// On first loop first be need to see a SOA RR and check that with the request serial.
 		if !tsigOptions.TimersOnly {
 			if len(r.Answer) == 0 {
@@ -272,18 +275,6 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 				ch <- &Envelope{Answer: []RR{r.Answer[0]}}
 				return
 			}
-			if len(r.Answer) > 2 {
-				if _, ok := r.Answer[1].(*SOA); ok {
-					expectSOA++
-				}
-			}
-		}
-
-		if options != nil && options.TSIGSigner != nil && t != nil { // Original request had tsig, so we need to check that.
-			if err := TSIGVerify(r, options.TSIGSigner, &tsigOptions); err != nil {
-				ch <- &Envelope{Answer: r.Answer, Error: err}
-				return
-			}
 		}
 
 		ch <- &Envelope{Answer: r.Answer}
@@ -297,7 +288,15 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 
 		// If we see the first SOA's serial expectSOA times we need to stop.
 		for i := start; i < len(r.Answer); i++ {
-			if s, ok := r.Answer[i].(*SOA); ok && s.Serial == serial {
+			s, ok := r.Answer[i].(*SOA)
+			if second {
+				// A SOA with another serial as the second RR means ixfr, anything else is an axfr.
+				second = false
+				if ok && s.Serial != serial {
+					expectSOA++
+				}
+			}
+			if ok && s.Serial == serial {
 				expectSOA--
 				if expectSOA == 0 {
 					return
@@ -306,10 +305,6 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 		}
 
 		tsigOptions.TimersOnly = true
-		if t != nil {
-			// r must have tsig, otherwise errored out above
-			tsigOptions.RequestMAC = isTSIG(r).MAC
-		}
 	}
 }
 
@@ -331,19 +326,27 @@ func (c *Client) transferInIXFR(ctx context.Context, m *Msg, ch chan<- *Envelope
 //	close(env)
 //
 // The server is responsible for sending the correct sequence of RRs through the channel env.
+// When TransferOut returns an error the transfer has failed, and anything still sent on env is discarded
+// until env is closed.
 // If the clients's transport is nil [NewDefaultTransport] will be set and used.
 func (c *Client) TransferOut(w ResponseWriter, r *Msg, env <-chan *Envelope, options *TransferOption) (err error) {
+	defer func() {
+		if err == nil {
+			return // env was read until it was closed
+		}
+		// Drain env so the sender does not block on it. This is done in the background, as the caller needs
+		// the error now to be able to tell the sender to stop.
+		go func() {
+			for range env {
+			}
+		}()
+	}()
 	if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
 		return &Error{err: "bad network"}
 	}
 	if c.Transport == nil {
 		c.Transport = NewTransport()
 	}
-	defer func() {
-		// drain channel reads
-		for range env {
-		}
-	}()
 
 	tsigOptions := TSIGOption{}
 	t := isTSIG(r)
