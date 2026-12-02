@@ -1,5 +1,10 @@
 // Package svcb deals with all the intricacies of the SVCB/HTTPS RR. All the sub-types ([Pair]) used in
 // the RR are defined here.
+//
+// RFC 9460 allows the pairs in any order in a zone file, but in the wire format they must be in ascending key order, and
+// each key may be used only once. This package does not sort or deduplicate: the pairs, and the keys in [MANDATORY], are
+// used in the order they are given, also when they come from a zone file. Give them in ascending order. Pairs that
+// are out of order are an error when packing.
 package svcb
 
 import (
@@ -28,6 +33,8 @@ const (
 	KeyReserved uint16 = 65535
 )
 
+const key = "key"
+
 // Pair defines a key=value pair for the SVCB RR type. An SVCB RR can have multiple pairs appended to it.
 // The numerical key code is derived from the type, see [PairToKey].
 type Pair interface {
@@ -45,7 +52,7 @@ func KeyToString(k uint16) string {
 	if s, ok := keyToString[k]; ok {
 		return s
 	}
-	return "key" + strconv.Itoa(int(k))
+	return key + strconv.Itoa(int(k))
 }
 
 var keyToString = map[uint16]string{
@@ -65,11 +72,14 @@ func StringToKey(s string) uint16 {
 	if k, ok := stringToKey[s]; ok {
 		return k
 	}
-	if strings.HasPrefix(s, "key") {
-		k, _ := strconv.Atoi(s[3:])
-		return uint16(k)
+	if !strings.HasPrefix(s, key) {
+		return KeyReserved
 	}
-	return KeyReserved
+	k, err := strconv.Atoi(s[3:])
+	if err != nil {
+		return KeyReserved
+	}
+	return uint16(k)
 }
 
 var stringToKey = reverse.Map(keyToString)
@@ -148,13 +158,16 @@ func PairToKey(p Pair) uint16 {
 //	t := &svcb.ALPN{Alpn: []string{"xmpp-client"}}
 //	s.Value = append(s.Value, t)
 type MANDATORY struct {
-	Key []uint16
+	Key []uint16 // Key must be in ascending order, this is not checked when packing.
 }
 
 func (s *MANDATORY) String() string {
 	str := make([]string, len(s.Key))
 	for i, e := range s.Key {
 		str[i] = KeyToString(e)
+		if e == KeyReserved { // has no name
+			str[i] = key + "65535"
+		}
 	}
 	return strings.Join(str, ",")
 }

@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"time"
@@ -37,8 +38,7 @@ func TSIGSign(m *Msg, k TSIGSigner, options *TSIGOption) error {
 		return fmt.Errorf("%w: %s", ErrNoTSIG, "sign")
 	}
 
-	isPseudo := m.isPseudo() - 1 // should be 1 (only the tsig) or 2 (opt + tsig)
-	arcount := setArcount(m, isPseudo)
+	arcount := setArcount(m)
 	if arcount == -1 {
 		return fmt.Errorf("%w: %s", ErrNoTSIG, "sign")
 	}
@@ -49,6 +49,7 @@ func TSIGSign(m *Msg, k TSIGSigner, options *TSIGOption) error {
 	}
 
 	mac, err := k.Sign(t, macbuf, *options)
+	macbufs.Put(macbuf)
 	if err != nil {
 		return err
 	}
@@ -97,8 +98,7 @@ func TSIGVerify(m *Msg, k TSIGSigner, options *TSIGOption) error {
 		return ErrSig
 	}
 
-	isPseudo := m.isPseudo() - 1
-	arcount := setArcount(m, isPseudo)
+	arcount := setArcount(m)
 	if arcount == -1 {
 		return fmt.Errorf("%w: %s", ErrNoTSIG, "verify")
 	}
@@ -113,7 +113,9 @@ func TSIGVerify(m *Msg, k TSIGSigner, options *TSIGOption) error {
 	if err != nil {
 		return err
 	}
-	if err := k.Verify(t, macbuf, *options); err != nil {
+	err = k.Verify(t, macbuf, *options)
+	macbufs.Put(macbuf)
+	if err != nil {
 		return err
 	}
 
@@ -142,8 +144,10 @@ type TSIGOption struct {
 // TSIGigner defines an interface that allows for pluggeable signers and verifiers.
 type TSIGSigner interface {
 	// Sign is passed the to-be-signed binary data extracted from the DNS message in p. It should return the signature or an error.
+	// The data in p is only valid until Sign returns as this sync.Pooled internally.
 	Sign(t *TSIG, p []byte, options TSIGOption) ([]byte, error)
 	// Verify is passed the binary data with the TSIG octets and the TSIG RR. If the signature is valid it will return nil, otherwise an error.
+	// The data in p is only valid until Verify returns as this sync.Pooled internally.
 	Verify(t *TSIG, p []byte, options TSIGOption) error
 	// Key returns the key to sign or verify with.
 	Key() []byte
@@ -159,19 +163,23 @@ func isTSIG(m *Msg) *TSIG {
 	return nil
 }
 
-func setArcount(m *Msg, isPseudo int) int {
-	last := len(m.Ns) + len(m.Answer) + len(m.Extra) + isPseudo // skip question as 0th, is the first after question
-	off := jump.To(last, m.Data)
+// setArcount cuts the last RR, the TSIG/SIG, from m.Data. Where that RR starts is taken from the counts in m.Data, and
+// not from the unpacked message, as what was unpacked says nothing about the order of the RRs in m.Data.
+func setArcount(m *Msg) int {
+	if len(m.Data) < MsgHeaderSize {
+		return -1
+	}
+	arcount := int(binary.BigEndian.Uint16(m.Data[msgArcount:])) - 1
+	if arcount < 0 {
+		return -1
+	}
+	last := int(binary.BigEndian.Uint16(m.Data[6:])) + int(binary.BigEndian.Uint16(m.Data[8:])) + arcount
+	off := jump.To(last, m.Data) // skip question as 0th, is the first after question
 	if off == 0 {
 		return -1
 	}
 
 	m.Data = m.Data[:off]
-	arcount := len(m.Extra)
-	if isPseudo == 1 {
-		arcount++
-	}
 	pack.Uint16(uint16(arcount), m.Data, msgArcount) // decrease additional section count, because we removed the TSIG/SIG
 	return arcount
-
 }

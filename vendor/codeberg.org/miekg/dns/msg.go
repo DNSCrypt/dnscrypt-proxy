@@ -7,17 +7,20 @@ import (
 	"io"
 	"iter"
 	"net"
+	"net/netip"
+	"reflect"
 	"slices"
 	"strconv"
 
 	"codeberg.org/miekg/dns/internal/pack"
+	"codeberg.org/miekg/dns/internal/udpoob"
 	"codeberg.org/miekg/dns/internal/unpack"
 	"codeberg.org/miekg/dns/pkg/dnsnet"
 	"codeberg.org/miekg/dns/pkg/pool"
 	"codeberg.org/miekg/dns/rdata"
 )
 
-// ID by default returns a 16-bit random number to be used as a message id. The
+// ID by default returns a 16-bit random number to be used as a message ID. The
 // number is drawn from a cryptographically secure random number generator.
 // This being a variable the function can be reassigned to a custom function.
 // For instance, to make it return a static value for testing:
@@ -98,11 +101,27 @@ func packQuestion(rr RR, msg []byte, off int, compression map[string]uint16) (of
 	return off, nil
 }
 
+// isZeroData reports whether rr, that has class ANY or NONE, has no rdata and must be packed without it. This is
+// for dynamic updates, RFC 2136, where such an RR can have an RDLENGTH of zero.
+func isZeroData(rr RR) bool {
+	data := rr.Data()
+	if data == nil { // For meta RRs this is so, return false for these, and pack them normally.
+		return false
+	}
+	// this test is only done in specific case when the class is indicating a dynamic update removal
+	return reflect.ValueOf(data).IsZero()
+}
+
 func packRR(rr RR, msg []byte, off int, compression map[string]uint16) (headerEnd int, off1 int, err error) {
 	rrtype := RRToType(rr)
-	headerEnd, err = rr.Header().packHeader(msg, off, rrtype, compression)
+	hdr := rr.Header()
+	headerEnd, err = hdr.packHeader(msg, off, rrtype, compression)
 	if err != nil {
 		return headerEnd, len(msg), err
+	}
+	if (hdr.Class == ClassANY || hdr.Class == ClassNONE) && isZeroData(rr) { // isZeroData is slow because reflection, but not used in the normal hot path
+		binary.BigEndian.PutUint16(msg[headerEnd-2:], 0) // Set RDLENGTH to 0.
+		return headerEnd, headerEnd, nil
 	}
 	off1, err = zpack(rr, msg, headerEnd, compression)
 	if err != nil {
@@ -111,8 +130,7 @@ func packRR(rr RR, msg []byte, off int, compression map[string]uint16) (headerEn
 
 	rdlength := off1 - headerEnd
 	if rdlength <= MaxMsgSize { // overflow
-		// The RDLENGTH field is the last field in the header and we set it here.
-		binary.BigEndian.PutUint16(msg[headerEnd-2:], uint16(rdlength))
+		binary.BigEndian.PutUint16(msg[headerEnd-2:], uint16(rdlength)) // The RDLENGTH field is the last field in the header and we set it here.
 		return headerEnd, off1, nil
 	}
 
@@ -134,9 +152,8 @@ func unpackRR(msg *dnsnet.String, msgBuf []byte) (RR, error) {
 	msg.String = msg.String[:rdlength]
 	msgBuf = msgBuf[:unpack.Offset(rest, msgBuf)]
 
-	var rr RR
-	if newFn, ok := TypeToRR[typ]; ok {
-		rr = newFn()
+	rr := newRR(typ)
+	if rr != nil {
 		*rr.Header() = *h
 	} else {
 		rr = &RFC3597{Hdr: *h, RRType: typ}
@@ -241,43 +258,39 @@ func (m *Msg) Pack() error {
 		}
 	}
 
-	// Add an OPT RR if we see any of these.
-	tsigOrsig0 := false
-
-	opt := &OPT{} // hack, empty name, that gets filled if we did something
+	var opt *OPT
+	if isFlags(m) {
+		opt = &OPT{Hdr: Header{Name: "."}, Options: make([]EDNS0, 0, 2)}
+	}
 	if m.Rcode > 0xF {
-		opt.Hdr.Name = "."
 		opt.setRcode(m.Rcode) // we leave m.Rcode as packing/unpacking will set the correct bits there.
 	}
 	if m.UDPSize > MinMsgSize {
-		opt.Hdr.Name = "."
 		opt.setUDPSize(m.UDPSize)
 	}
 	if m.Security {
-		opt.Hdr.Name = "."
 		opt.setSecurity(true)
 	}
 	if m.CompactAnswers {
-		opt.Hdr.Name = "."
 		opt.setCompactAnswers(true)
 	}
 	if m.Delegation {
-		opt.Hdr.Name = "."
 		opt.setDelegation(true)
 	}
 	if m.Version > 0 {
-		opt.Hdr.Name = "."
 		opt.setVersion(m.Version)
 	}
 	if m.Flags > 0 {
-		opt.Hdr.Name = "."
 		opt.setFlags(m.Flags)
 	}
 
+	tsigOrsig0 := false
 	for i := range m.Pseudo {
 		switch x := m.Pseudo[i].(type) {
 		case EDNS0:
-			opt.Hdr.Name = "."
+			if opt == nil {
+				opt = &OPT{Hdr: Header{Name: "."}, Options: make([]EDNS0, 0, 2)}
+			}
 			opt.Options = append(opt.Options, x)
 		default:
 			tsigOrsig0 = true
@@ -286,7 +299,7 @@ func (m *Msg) Pack() error {
 	// Only pack opt if something has been put into it, otherwise we may have a TSIG/SIG0.
 	// Pack it here so we don't add it the m.Extra, as the options (only) should be available in pseudo.
 	// Also OPT may be anywhere in m.Extra, here it will be first.
-	if len(opt.Hdr.Name) != 0 {
+	if opt != nil {
 		if _, off, err = packRR(opt, m.Data, off, nil); err != nil {
 			compressionPool.Put(compression)
 			return err
@@ -318,9 +331,8 @@ func (m *Msg) unpackQuestion(msg *dnsnet.String, msgBuf []byte) (RR, error) {
 		return nil, unpack.Errorf("overflow %s", "Question class")
 	}
 
-	var rr RR
-	if newFn, ok := TypeToRR[m.qtype]; ok {
-		rr = newFn()
+	rr := newRR(m.qtype)
+	if rr != nil {
 		*rr.Header() = Header{Name: name, Class: m.qclass}
 	} else {
 		rr = &RFC3597{Header{Name: name, Class: m.qclass}, rdata.RFC3597{RRType: m.qtype}}
@@ -425,12 +437,15 @@ Rest:
 	// Check for the OPT/TSIG/SIG RR and move it to the Pseudo section.
 	m.Pseudo = m.Pseudo[:0] // Reset pseudo as we need to fill it from the Extra section.
 	counts = 0              // reuse counts, use the two 32 bit halves
+	// An error from here on must not return, as the nil sentinels put in m.Extra are deleted after the loop.
+Pseudo:
 	for i := len(m.Extra) - 1; i >= 0; i-- {
 
 		switch opt := m.Extra[i].(type) {
 		case *OPT:
 			if uint32(counts) > 0 {
-				return unpack.Errorf("multiple OPT RRs")
+				err = unpack.Errorf("multiple OPT RRs")
+				break Pseudo
 			}
 
 			m.Security = opt.security()
@@ -454,7 +469,8 @@ Rest:
 
 		case *TSIG, *SIG:
 			if uint32(counts>>32) > 0 {
-				return unpack.Errorf("multiple TSIG/SIG RRs")
+				err = unpack.Errorf("multiple TSIG/SIG RRs")
+				break Pseudo
 			}
 
 			m.Pseudo = append([]RR{m.Extra[i]}, m.Pseudo...)
@@ -463,15 +479,15 @@ Rest:
 			counts += 1 << 32
 		}
 	}
-	if !s.Empty() {
-		return unpack.Errorf("%d more octets", len(s.String))
+	if err == nil && !s.Empty() {
+		err = unpack.Errorf("%d more octets", len(s.String))
 	}
 
 	// TODO(miek): might it be possible, to do this in the loop - I've tried, but switching elements while
 	// looping remained problematic. For now, another loop over m.Extra.
 	m.Extra = slices.DeleteFunc(m.Extra, func(rr RR) bool { return rr == nil })
 
-	return nil
+	return err
 }
 
 // Convert a complete message to a string with dig-like output. String also looks at the [Msg.Options] and
@@ -485,7 +501,7 @@ func (m *Msg) String() string {
 
 	sb.WriteString(m.MsgHeader.String())
 	// if core EDNS flags are set, we print this (flags are already handled in MsgHeader)
-	if m.UDPSize > 0 || m.Security || m.CompactAnswers || m.Delegation || m.Flags > 0 {
+	if isFlags(m) {
 		sb.WriteString(";; EDNS, version: ")
 		sb.WriteString(strconv.Itoa(int(m.Version)))
 		sb.WriteString(", udp: ")
@@ -604,11 +620,16 @@ func (m *Msg) String() string {
 	return s
 }
 
+// isFlags is dnsutil.IsFlags.
+func isFlags(m *Msg) bool {
+	return m.UDPSize > MinMsgSize || m.Security || m.CompactAnswers || m.Delegation || m.Flags > 0 || m.Rcode > 0xF || m.Version > 0
+}
+
 // isPseudo returns (1 or 2) if we should have a pseudo section in this message, or not (0). It returns an
 // int becuse we need that number of the Extra section sizing.
 func (m *Msg) isPseudo() int {
 	n := 0
-	if m.UDPSize > MinMsgSize || m.Security || m.CompactAnswers || m.Delegation || m.Flags > 0 || m.Rcode > 0xF || m.Version > 0 {
+	if isFlags(m) {
 		n = 1
 	}
 	lp := len(m.Pseudo)
@@ -655,7 +676,7 @@ func (m *Msg) Len() int {
 
 	// isPseudo call is basically already done in the above loop where we get the length, only things left
 	// are the extra checks we do here. See [isPseudo] and keep in sync.
-	if len(m.Pseudo) > 0 || m.UDPSize > MinMsgSize || m.Security || m.CompactAnswers || m.Delegation || m.Flags > 0 || m.Rcode > 0xF || m.Version > 0 {
+	if len(m.Pseudo) > 0 || isFlags(m) {
 		// If we find things in pseudo we get an OPT RR (fix length) plus the length of the option. OPT is always 11, 10 + "." (root label)
 		// In case of only a TSIG/SIG0 we overestimate, but because of speed we don't want to the full i.Pseudo check.
 		l += minHeaderSize
@@ -710,17 +731,20 @@ func (m *Msg) WriteTo(w io.Writer) (int64, error) {
 		}
 	}
 
-	if rc, ok := w.(ResponseController); ok {
-		rc.SetWriteDeadline()
-	}
-
 	r := w.(ResponseWriter) // panic if wrong, saves an if here, assume this always to be true
 
 	if sock, ok := r.Conn().(*net.UDPConn); ok {
 		sess := r.Session()
 		if sess != nil {
-			oob := sourceFromOOB(sess.OOB)
-			n, _, err := sock.WriteMsgUDP(m.Data, oob, sess.Addr)
+			if sess.writer != nil && sess.writer.write(sess, m.Data) {
+				n := len(m.Data)
+				msgPut(m)
+				return int64(n), nil
+			}
+			oob := udpoob.Source(sess.OOB)
+			ap := sess.Addr.AddrPort()
+			ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+			n, _, err := sock.WriteMsgUDPAddrPort(m.Data, oob, ap)
 			msgPut(m)
 			return int64(n), err
 		}
@@ -730,10 +754,13 @@ func (m *Msg) WriteTo(w io.Writer) (int64, error) {
 		return int64(n), err
 	}
 
-	l := make([]byte, 2)
-	binary.BigEndian.PutUint16(l, uint16(len(m.Data)))
-	l = append(l, m.Data...)
-	n, err := r.Write(l)
+	if rc, ok := w.(ResponseController); ok {
+		rc.SetWriteDeadline()
+	}
+
+	l := [2]byte{}
+	binary.BigEndian.PutUint16(l[:], uint16(len(m.Data)))
+	n, err := r.Write(append(l[:], m.Data...))
 	msgPut(m)
 	if err != nil {
 		// hit deadline or other troubles, close this conn.
@@ -840,20 +867,18 @@ func (m *Msg) Copy() *Msg {
 // NewMsg returns a new message with the question section sets to z (z is made fully qualified) and the type t. If the type isn't know nil
 // is returned, the recursion desired bit is set. If c is given it is used as the class.
 func NewMsg(z string, t uint16, c ...uint16) *Msg {
-	var rr RR
-	newFn, ok := TypeToRR[t]
-	if !ok {
+	rr := newRR(t)
+	if rr == nil {
 		return nil
 	}
-	m := new(Msg)
-	m.ID = ID()
-	m.RecursionDesired = true
-	rr = newFn()
 	rr.Header().Name = dnsutilFqdn(z)
 	rr.Header().Class = ClassINET
 	if len(c) > 0 {
 		rr.Header().Class = c[0]
 	}
+	m := new(Msg)
+	m.ID = ID()
+	m.RecursionDesired = true
 	m.Question = []RR{rr}
 	return m
 }

@@ -41,10 +41,10 @@ func (rr *ZONEMD) Sign(zone []RR, options *ZONEMDOption) error {
 	defer options.Put(rrdata)
 	s := hash.New()
 	for i := range zone {
-		if _, ok := zone[i].(*ZONEMD); ok {
+		if _, ok := zone[i].(*ZONEMD); ok && EqualName(zone[i].Header().Name, rr.Header().Name) {
 			continue
 		}
-		if s, ok := zone[i].(*RRSIG); ok && s.TypeCovered == TypeZONEMD {
+		if s, ok := zone[i].(*RRSIG); ok && s.TypeCovered == TypeZONEMD && EqualName(zone[i].Header().Name, rr.Header().Name) {
 			continue
 		}
 		if s, ok := zone[i].(*SOA); ok {

@@ -1,8 +1,6 @@
 package dns
 
 import (
-	"strings"
-
 	"codeberg.org/miekg/dns/internal/ddd"
 	"codeberg.org/miekg/dns/internal/dnslex"
 )
@@ -142,15 +140,16 @@ func escapedStringOffset(s string, desiredByteOffset int) (int, bool) {
 // remainder returns a remainder of the rdata with embedded spaces, return the parsed string (sans the spaces)
 // or an error
 func remainder(c *dnslex.Lexer, errstr string) (string, error) {
-	sb := &strings.Builder{} // allocate on stack, no pooling
+	c.Join() // we get a single token
+	s := ""
 	for {
 		l, _ := c.Next()
 		switch l.Value {
 		case dnslex.String:
-			sb.WriteString(l.Token)
+			s += l.Token
 		case dnslex.Blank:
 		case dnslex.Newline, dnslex.EOF:
-			return sb.String(), nil
+			return s, nil
 		default:
 			return "", &ParseError{err: errstr, lex: l}
 		}
