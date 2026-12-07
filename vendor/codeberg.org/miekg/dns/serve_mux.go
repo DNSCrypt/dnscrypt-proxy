@@ -3,7 +3,9 @@ package dns
 import (
 	"context"
 	"io"
+	"maps"
 	"sync"
+	"sync/atomic"
 )
 
 // Handler is implemented by any value that implements ServeDNS. The message r is minimally decoded, only up
@@ -30,9 +32,9 @@ func Zone(ctx context.Context) string {
 	return zone
 }
 
-type contextKey string
+type contextKey struct{}
 
-var contextKeyZone = contextKey("zone")
+var contextKeyZone contextKey
 
 // The HandlerFunc type is an adapter to allow the use of ordinary functions as DNS handlers.  If f is a function
 // with the appropriate signature, HandlerFunc(f) is a Handler object that calls f.
@@ -50,12 +52,14 @@ func (f HandlerFunc) ServeDNS(ctx context.Context, w ResponseWriter, r *Msg) { f
 //
 // ServeMux is also safe for concurrent access from multiple goroutines. The zero ServeMux is empty and ready for use.
 type ServeMux struct {
-	z map[uint16]map[string]Handler
-	sync.RWMutex
+	// z is never changed once it is stored, Handle and HandleRemove store a changed copy. This keeps match
+	// lock free.
+	z            atomic.Pointer[map[uint16]map[string]Handler]
+	sync.RWMutex // for the writers
 }
 
 // NewServeMux allocates and returns a new ServeMux.
-func NewServeMux() *ServeMux { return &ServeMux{z: map[uint16]map[string]Handler{}} }
+func NewServeMux() *ServeMux { return &ServeMux{} }
 
 // DefaultServeMux is the default ServeMux used by Serve.
 var DefaultServeMux = NewServeMux()
@@ -65,11 +69,13 @@ func (mux *ServeMux) match(q string, t, c uint16) (Handler, string) {
 
 	var handler Handler
 	var off, end = 0, false
-	mux.RLock()
-	m, ok := mux.z[c] // get the class map
+	z := mux.z.Load()
+	if z == nil {
+		return nil, ""
+	}
+	m, ok := (*z)[c] // get the class map
 	if !ok {
 		// we don't know anything about the class.
-		mux.RUnlock()
 		return nil, ""
 	}
 	for ; !end; off, end = dnsutilNext(q, off) {
@@ -77,14 +83,17 @@ func (mux *ServeMux) match(q string, t, c uint16) (Handler, string) {
 			// Only the DS of a zone apex (off == 0) lives in the parent. A match at off > 0 is either a name
 			// below the apex, which belongs to this zone, or the parent of the apex matched in the first iteration.
 			if t != TypeDS || off > 0 {
-				mux.RUnlock()
 				return h, q[off:]
 			}
 			// Continue for DS to see if we have a parent too, if so delegate to the parent.
 			handler = h
 		}
 	}
-	mux.RUnlock()
+	// The loop stops at the last label and never looks up the root zone (unless q is the root). The root is the
+	// closest match for every name not matched above, and the parent of last resort for the DS of an apex.
+	if h, ok := m["."]; ok {
+		return h, "."
+	}
 	if handler != nil { // never found a parent, just give the DS query to this handler
 		return handler, q
 	}
@@ -93,22 +102,36 @@ func (mux *ServeMux) match(q string, t, c uint16) (Handler, string) {
 
 // Handle adds a handler to the ServeMux for pattern. Identical patterns silently overwrites earlier handlers.
 // Optionally a class can be given, this defaults to [ClassINET].
+//
+// See https://codeberg.org/miekg/dns/issues/1256, if you need to register a lot of zones and experience the
+// slow down documented there.
 func (mux *ServeMux) Handle(pattern string, handler Handler, class ...uint16) {
+	// This is O(n^2) due to the implementation.
 	if dnsutilCanonical(pattern) != pattern || pattern == "" {
 		panic("dns: pattern should be in canonical form: " + pattern)
 	}
-	mux.Lock()
-	if mux.z == nil {
-		mux.z = make(map[uint16]map[string]Handler)
-	}
+	mux.update(class, func(m map[string]Handler) { m[pattern] = handler })
+}
+
+// update calls f with a copy of the patterns for class, which defaults to [ClassINET], and then makes that
+// copy the current one.
+func (mux *ServeMux) update(class []uint16, f func(map[string]Handler)) {
 	c := uint16(ClassINET)
 	if len(class) > 0 {
 		c = class[0]
 	}
-	if mux.z[c] == nil {
-		mux.z[c] = make(map[string]Handler)
+	mux.Lock()
+	z := map[uint16]map[string]Handler{}
+	if old := mux.z.Load(); old != nil {
+		z = maps.Clone(*old)
 	}
-	mux.z[c][pattern] = handler
+	m := maps.Clone(z[c])
+	if m == nil {
+		m = map[string]Handler{}
+	}
+	f(m)
+	z[c] = m
+	mux.z.Store(&z)
 	mux.Unlock()
 }
 
@@ -123,13 +146,7 @@ func (mux *ServeMux) HandleRemove(pattern string, class ...uint16) {
 	if dnsutilCanonical(pattern) != pattern || pattern == "" {
 		panic("dns: pattern should be in canonical form: " + pattern)
 	}
-	mux.Lock()
-	if len(class) > 0 {
-		delete(mux.z[class[0]], pattern)
-	} else {
-		delete(mux.z[ClassINET], pattern)
-	}
-	mux.Unlock()
+	mux.update(class, func(m map[string]Handler) { delete(m, pattern) })
 }
 
 // ServeDNS dispatches the request to the handler whose pattern most closely matches the request message.
@@ -138,18 +155,18 @@ func (mux *ServeMux) HandleRemove(pattern string, class ...uint16) {
 // are redirected to the parent zone (if that is also registered), otherwise the current zone gets the query.
 //
 // If no handler is found a standard REFUSED message is returned. No checks are made on the request message.
-func (mux *ServeMux) ServeDNS(ctx context.Context, w ResponseWriter, req *Msg) {
-	if req.qtype == 0 { // this is an implicit check that we've at least seen something resembling a question
-		refuse(w, req)
+func (mux *ServeMux) ServeDNS(ctx context.Context, w ResponseWriter, r *Msg) {
+	if r.qtype == 0 { // this is an implicit check that we've at least seen something resembling a question
+		refuse(w, r)
 		return
 	}
 
-	if h, zone := mux.match(req.Question[0].Header().Name, req.qtype, req.qclass); h != nil {
-		h.ServeDNS(context.WithValue(ctx, contextKeyZone, zone), w, req)
+	if h, zone := mux.match(r.Question[0].Header().Name, r.qtype, r.qclass); h != nil {
+		h.ServeDNS(context.WithValue(ctx, contextKeyZone, zone), w, r)
 		return
 	}
 
-	refuse(w, req)
+	refuse(w, r)
 }
 
 // Handle registers the handler with the given pattern in the [DefaultServeMux]. The documentation for

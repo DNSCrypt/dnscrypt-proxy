@@ -13,7 +13,7 @@ import (
 // Wire constants and supported types.
 const (
 
-	// If you add one here, also add internal/dnsstrings/types.go
+	// If you add one here, also add internal/dnsstring/types.go
 
 	TypeNone       uint16 = 0
 	TypeA          uint16 = 1
@@ -26,6 +26,7 @@ const (
 	TypeMG         uint16 = 8
 	TypeMR         uint16 = 9
 	TypeNULL       uint16 = 10
+	TypeWKS        uint16 = 11 // Not implemented.
 	TypePTR        uint16 = 12
 	TypeHINFO      uint16 = 13
 	TypeMINFO      uint16 = 14

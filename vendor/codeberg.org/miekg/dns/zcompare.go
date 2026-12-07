@@ -1480,6 +1480,13 @@ func (rr *NID) compare(b RR) (x int) {
 		}
 		return 1
 	}
+	x = cmp.Compare(rr.NodeID, b.(*NID).NodeID)
+	if x != 0 {
+		if x < 0 {
+			return -1
+		}
+		return 1
+	}
 	return 0
 }
 
@@ -1503,6 +1510,13 @@ func (rr *L32) compare(b RR) (x int) {
 
 func (rr *L64) compare(b RR) (x int) {
 	x = cmp.Compare(rr.Preference, b.(*L64).Preference)
+	if x != 0 {
+		if x < 0 {
+			return -1
+		}
+		return 1
+	}
+	x = cmp.Compare(rr.Locator64, b.(*L64).Locator64)
 	if x != 0 {
 		if x < 0 {
 			return -1

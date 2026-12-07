@@ -23,8 +23,7 @@ func SIG0Sign(m *Msg, k SIG0Signer, options *SIG0Option) error {
 		return fmt.Errorf("%w: %s", ErrNoSIG0, "sign")
 	}
 
-	isPseudo := m.isPseudo() - 1 // should be 1 (only the tsig) or 2 (opt + tsig)
-	arcount := setArcount(m, isPseudo)
+	arcount := setArcount(m)
 	if arcount == -1 {
 		return fmt.Errorf("%w: %s", ErrNoSIG0, "sign")
 	}
@@ -61,8 +60,7 @@ func SIG0Verify(m *Msg, y *KEY, k SIG0Signer, options *SIG0Option) error {
 		return fmt.Errorf("%w: %s", ErrNoSIG0, "verify")
 	}
 
-	isPseudo := m.isPseudo() - 1
-	arcount := setArcount(m, isPseudo)
+	arcount := setArcount(m)
 	if arcount == -1 {
 		return fmt.Errorf("%w: %s", ErrNoSIG0, "verify")
 	}

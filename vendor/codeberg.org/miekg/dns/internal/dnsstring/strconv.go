@@ -3,13 +3,14 @@ package dnsstring
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"time"
 )
 
 func AtoiUint8(s string) (uint8, error) {
 	i, err := strconv.Atoi(s)
-	if i < 0 {
+	if i < 0 || i > math.MaxUint8 {
 		return 0, strconv.ErrRange
 	}
 	return uint8(i), err
@@ -17,17 +18,14 @@ func AtoiUint8(s string) (uint8, error) {
 
 func AtoiUint16(s string) (uint16, error) {
 	i, err := strconv.Atoi(s)
-	if i < 0 {
+	if i < 0 || i > math.MaxUint16 {
 		return 0, strconv.ErrRange
 	}
 	return uint16(i), err
 }
 
 func AtoiUint32(s string) (uint32, error) {
-	i, err := strconv.Atoi(s)
-	if i < 0 {
-		return 0, strconv.ErrRange
-	}
+	i, err := strconv.ParseUint(s, 10, 32)
 	return uint32(i), err
 }
 

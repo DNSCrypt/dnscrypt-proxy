@@ -56,7 +56,7 @@ type RR interface {
 	Cloner
 }
 
-// An RDATA represents a DNS rdata element, this is the part of the RR minus the [Header].
+// An RDATA represents a DNS rdata element, this is the part of the [RR] minus the [Header].
 type RDATA interface {
 	// Len is the length of the resource data when encoded in wire format.
 	Len() int
@@ -371,7 +371,7 @@ func (h *MsgHeader) String() string {
 // ToRFC3597 converts a known RR to the unknown RR representation from RFC 3597.
 func (rr *RFC3597) ToRFC3597(r RR) error {
 	buf := make([]byte, r.Len())
-	headerEnd, off, err := packRR(r, buf, 0, map[string]uint16{})
+	headerEnd, off, err := packRR(r, buf, 0, nil)
 	if err != nil {
 		return err
 	}

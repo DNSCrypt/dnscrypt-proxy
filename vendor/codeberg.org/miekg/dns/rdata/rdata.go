@@ -468,14 +468,17 @@ type ZONEMD struct {
 	Digest string `dns:"hex"`
 }
 
-// SVCB data. See RFC 9460.
+// SVCB data. See RFC 9460. It is the responsibility of the caller to put the Pairs in ascending key order, also in a zone file, and avoid
+// duplicates. Out of order Pairs are detected in Pack - but not duplicates.
 type SVCB struct {
 	Priority uint16      // If zero, Value must be empty or discarded by the user of this library.
 	Target   string      `dns:"name"`
 	Value    []svcb.Pair `dns:"pairs"`
 }
 
-// DELEG data. See draft https://datatracker.ietf.org/doc/draft-ietf-deleg/.
+// DELEG data. See draft https://datatracker.ietf.org/doc/draft-ietf-deleg/. It is the responsibilty of the
+// caller to put the Infos in the correct order and avoid duplicates. Out of order Infos are detected in Pack
+// - but not duplicates.
 type DELEG struct {
 	Value []deleg.Info `dns:"infos"`
 }
