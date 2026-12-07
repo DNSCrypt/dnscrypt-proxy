@@ -78,7 +78,7 @@ github.com/jedisct1/go-hpke-compact
 # github.com/jedisct1/go-ipcrypt v0.1.2
 ## explicit; go 1.20
 github.com/jedisct1/go-ipcrypt
-# github.com/jedisct1/go-minisign v0.3.0
+# github.com/jedisct1/go-minisign v0.3.1
 ## explicit; go 1.25.0
 github.com/jedisct1/go-minisign
 github.com/jedisct1/go-minisign/internal/slhdsa

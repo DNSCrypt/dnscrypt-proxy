@@ -75,6 +75,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           MINISIGN_SK: ${{ secrets.MINISIGN_SK }}
+          MINISIGN2_SK: ${{ secrets.MINISIGN2_SK }}
         run: |
           sudo apt-get -y install libsodium-dev
           MINISIGN_COMMIT=418af7bf9fbde63300e5cf2149ac9624f9c2473e # 2.0.0

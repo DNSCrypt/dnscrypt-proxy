@@ -1,6 +1,7 @@
 .ci/*.log
 .ci/*.md
 .ci/*.md.minisig
+.ci/*.md.minisig2
 .ci/test-dnscrypt-proxy.toml
 .idea
 *.dll
@@ -17,6 +18,7 @@ contrib/msi/*.wixobj
 contrib/msi/*.wixpdb
 dnscrypt-proxy/*.md
 dnscrypt-proxy/*.md.minisig
+dnscrypt-proxy/*.md.minisig2
 dnscrypt-proxy/dnscrypt-proxy
 dnscrypt-proxy/dnscrypt-proxy2
 LOG.md

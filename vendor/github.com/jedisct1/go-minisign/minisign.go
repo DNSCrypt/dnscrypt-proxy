@@ -60,6 +60,23 @@ func NewPublicKey(publicKeyStr string) (PublicKey, error) {
 	return publicKey, nil
 }
 
+func signatureDefaultExtension(signatureAlgorithm [2]byte) string {
+	if signatureAlgorithm == algSLHDSA {
+		return ".minisig2"
+	}
+	return ".minisig"
+}
+
+// SignatureDefaultExtension returns the usual extension of signatures made with this key, ".minisig2" or ".minisig".
+func (publicKey *PublicKey) SignatureDefaultExtension() string {
+	return signatureDefaultExtension(publicKey.SignatureAlgorithm)
+}
+
+// SignatureDefaultExtension returns the usual extension of a file holding this signature, ".minisig2" or ".minisig".
+func (signature Signature) SignatureDefaultExtension() string {
+	return signatureDefaultExtension(signature.SignatureAlgorithm)
+}
+
 // DecodePublicKey parses the content of a public key file.
 func DecodePublicKey(in string) (PublicKey, error) {
 	var publicKey PublicKey

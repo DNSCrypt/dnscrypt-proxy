@@ -29,6 +29,8 @@ fmt.Println(sig.TrustedComment)
 
 `VerifyFromFile` streams the file instead of loading it into memory, unless the signature is a legacy one.
 
+Keys and signatures have a `SignatureDefaultExtension()` method, that returns the usual extension of the signature file: `.minisig2` or `.minisig`.
+
 ## Signing
 
 ```go

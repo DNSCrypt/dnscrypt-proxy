@@ -228,6 +228,12 @@ func (sk *PrivateKey) PublicKey() PublicKey {
 	return pk
 }
 
+// SignatureDefaultExtension returns the usual extension of signatures made with this key, ".minisig2" or ".minisig".
+// It also works on a key that is still encrypted.
+func (sk *PrivateKey) SignatureDefaultExtension() string {
+	return signatureDefaultExtension(sk.SignatureAlgorithm)
+}
+
 // SignOptions configures a signing operation.
 type SignOptions struct {
 	// UntrustedComment is written as the first line of the signature file.
