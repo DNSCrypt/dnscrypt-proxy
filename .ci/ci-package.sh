@@ -6,6 +6,11 @@ PACKAGE_VERSION="$1"
 
 cd dnscrypt-proxy || exit 1
 
+msi_version=$PACKAGE_VERSION
+case "$PACKAGE_VERSION" in
+  dev-*) msi_version=$(go run -mod=vendor . -version) ;;
+esac
+
 sudo dpkg --add-architecture i386
 sudo apt-get update
 sudo apt-get install -y ca-certificates unzip wget wine wine32:i386
@@ -32,7 +37,6 @@ srcdir=$(
   cd ..
   pwd
 )
-version=$PACKAGE_VERSION
 
 cd "$HOME"/wix || exit
 
@@ -50,8 +54,8 @@ for arch in x64 x86; do
 
   echo $arch
 
-  wine candle.exe -dVersion="$version" -dPlatform=$arch -dPath=build\\$binpath -arch $arch wixproj\\dnscrypt.wxs -out build\\dnscrypt-$arch.wixobj
-  wine light.exe -out build\\dnscrypt-proxy-$arch-"$version".msi build\\dnscrypt-$arch.wixobj -sval
+  wine candle.exe -dVersion="$msi_version" -dPlatform=$arch -dPath=build\\$binpath -arch $arch wixproj\\dnscrypt.wxs -out build\\dnscrypt-$arch.wixobj
+  wine light.exe -out build\\dnscrypt-proxy-$arch-"$PACKAGE_VERSION".msi build\\dnscrypt-$arch.wixobj -sval
 done
 
 cd "$builddir" || exit
