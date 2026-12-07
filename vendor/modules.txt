@@ -1,4 +1,4 @@
-# codeberg.org/miekg/dns v0.6.133
+# codeberg.org/miekg/dns v0.6.134
 ## explicit; go 1.27.0
 codeberg.org/miekg/dns
 codeberg.org/miekg/dns/deleg
@@ -35,8 +35,8 @@ github.com/cloudflare/circl/pke/kyber/internal/common/params
 github.com/cloudflare/circl/pke/kyber/kyber768
 github.com/cloudflare/circl/pke/kyber/kyber768/internal
 github.com/cloudflare/circl/simd/keccakf1600
-# github.com/coreos/go-systemd/v22 v22.7.0
-## explicit; go 1.23
+# github.com/coreos/go-systemd/v22 v22.8.0
+## explicit; go 1.24
 github.com/coreos/go-systemd/v22/activation
 github.com/coreos/go-systemd/v22/daemon
 # github.com/dchest/safefile v0.0.0-20151022103144-855e8d98f185
@@ -52,11 +52,12 @@ github.com/gorilla/websocket
 # github.com/hashicorp/go-immutable-radix/v2 v2.1.0
 ## explicit; go 1.18
 github.com/hashicorp/go-immutable-radix/v2
-# github.com/hashicorp/go-syslog v1.0.0
-## explicit
+# github.com/hashicorp/go-syslog v1.0.1
+## explicit; go 1.23.0
 github.com/hashicorp/go-syslog
-# github.com/hashicorp/golang-lru/v2 v2.0.0
+# github.com/hashicorp/golang-lru/v2 v2.0.7
 ## explicit; go 1.18
+github.com/hashicorp/golang-lru/v2/internal
 github.com/hashicorp/golang-lru/v2/simplelru
 # github.com/hectane/go-acl v1.0.0
 ## explicit; go 1.25.0
@@ -77,9 +78,10 @@ github.com/jedisct1/go-hpke-compact
 # github.com/jedisct1/go-ipcrypt v0.1.2
 ## explicit; go 1.20
 github.com/jedisct1/go-ipcrypt
-# github.com/jedisct1/go-minisign v0.0.0-20260527172527-a09352b57a22
+# github.com/jedisct1/go-minisign v0.3.0
 ## explicit; go 1.25.0
 github.com/jedisct1/go-minisign
+github.com/jedisct1/go-minisign/internal/slhdsa
 # github.com/jedisct1/go-sieve-cache v0.1.9
 ## explicit; go 1.21
 github.com/jedisct1/go-sieve-cache/pkg/sievecache
@@ -95,9 +97,6 @@ github.com/kardianos/service
 # github.com/lifenjoiner/dhcpdns v0.0.7
 ## explicit; go 1.20
 github.com/lifenjoiner/dhcpdns
-# github.com/miekg/dns v1.1.73
-## explicit; go 1.25.0
-github.com/miekg/dns
 # github.com/oneregex/revera/go v0.0.0-20261014081440-64b07f96fe82
 ## explicit; go 1.27.0
 github.com/oneregex/revera/go
@@ -111,7 +110,7 @@ github.com/powerman/check/internal/spew
 # github.com/quic-go/qpack v0.6.0
 ## explicit; go 1.24
 github.com/quic-go/qpack
-# github.com/quic-go/quic-go v0.65.0
+# github.com/quic-go/quic-go v0.66.0
 ## explicit; go 1.26.0
 github.com/quic-go/quic-go
 github.com/quic-go/quic-go/http3
@@ -122,6 +121,7 @@ github.com/quic-go/quic-go/internal/handshake
 github.com/quic-go/quic-go/internal/monotime
 github.com/quic-go/quic-go/internal/protocol
 github.com/quic-go/quic-go/internal/qerr
+github.com/quic-go/quic-go/internal/udp
 github.com/quic-go/quic-go/internal/utils
 github.com/quic-go/quic-go/internal/utils/linkedlist
 github.com/quic-go/quic-go/internal/utils/minheap
@@ -131,7 +131,7 @@ github.com/quic-go/quic-go/qlog
 github.com/quic-go/quic-go/qlogwriter
 github.com/quic-go/quic-go/qlogwriter/jsontext
 github.com/quic-go/quic-go/quicvarint
-# golang.org/x/crypto v0.59.0
+# golang.org/x/crypto v0.60.0
 ## explicit; go 1.26.0
 golang.org/x/crypto/blake2b
 golang.org/x/crypto/chacha20
@@ -149,15 +149,12 @@ golang.org/x/crypto/pbkdf2
 golang.org/x/crypto/poly1305
 golang.org/x/crypto/salsa20/salsa
 golang.org/x/crypto/scrypt
-# golang.org/x/net v0.62.0
+# golang.org/x/net v0.63.0
 ## explicit; go 1.26.0
 golang.org/x/net/bpf
 golang.org/x/net/http/httpguts
-golang.org/x/net/http2
 golang.org/x/net/http2/hpack
 golang.org/x/net/idna
-golang.org/x/net/internal/httpcommon
-golang.org/x/net/internal/httpsfv
 golang.org/x/net/internal/iana
 golang.org/x/net/internal/socket
 golang.org/x/net/internal/socks

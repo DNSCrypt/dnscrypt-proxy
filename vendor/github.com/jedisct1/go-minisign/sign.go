@@ -3,38 +3,40 @@ package minisign
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/jedisct1/go-minisign/internal/slhdsa"
 	"golang.org/x/crypto/blake2b"
 	"golang.org/x/crypto/scrypt"
 )
 
 const (
-	sigAlgEd            = "Ed"
-	kdfAlgScrypt        = "Sc"
-	chkAlgBlake2b       = "B2"
-	commentPrefix       = "untrusted comment: "
-	trustedPrefix       = "trusted comment: "
-	defaultSigUntrusted = "signature from minisign secret key"
-	secretKeyLen        = 158
-	streamLen           = 104
+	kdfAlgScrypt  = "Sc"
+	chkAlgBlake2b = "B2"
+	commentPrefix = "untrusted comment: "
+	trustedPrefix = "trusted comment: "
+	secretKeyLen  = 158
+	streamLen     = 104
 
-	// trustedCommentMaxLen mirrors TRUSTEDCOMMENTMAXBYTES in the C
-	// reference: any longer line cannot be read back by minisign(1).
-	trustedCommentMaxLen = 8192 - len(trustedPrefix)
+	// The longest comments minisign can read back, even with CRLF line endings.
+	untrustedCommentMaxLen = 1024 - len(commentPrefix) - 3
+	trustedCommentMaxLen   = 8192 - len(trustedPrefix) - 3
 )
 
-// PrivateKey is a minisign Ed25519 secret key. It may be stored in encrypted
-// form; call Decrypt with the passphrase before signing in that case.
+// PrivateKey is a minisign secret key, either Ed25519 or SLH-DSA.
+// If it is stored encrypted, call Decrypt with the passphrase before signing.
 type PrivateKey struct {
 	UntrustedComment   string
 	SignatureAlgorithm [2]byte
@@ -59,7 +61,7 @@ func NewPrivateKey(in string) (PrivateKey, error) {
 	var sk PrivateKey
 	bin, err := base64.StdEncoding.DecodeString(trimCarriageReturn(in))
 	if err != nil || len(bin) != secretKeyLen {
-		return sk, errors.New("Invalid encoded secret key")
+		return sk, errors.New("minisign: invalid encoded secret key")
 	}
 	copy(sk.SignatureAlgorithm[:], bin[0:2])
 	copy(sk.KDFAlgorithm[:], bin[2:4])
@@ -70,13 +72,26 @@ func NewPrivateKey(in string) (PrivateKey, error) {
 	copy(sk.KeyId[:], bin[54:62])
 	copy(sk.SecretKey[:], bin[62:126])
 	copy(sk.Checksum[:], bin[126:158])
-	if string(sk.SignatureAlgorithm[:]) != sigAlgEd {
-		return sk, errors.New("Unsupported signature algorithm")
+	if sk.SignatureAlgorithm != algEd25519 && sk.SignatureAlgorithm != algSLHDSA {
+		return sk, errors.New("minisign: unsupported signature algorithm")
 	}
 	if string(sk.ChecksumAlgorithm[:]) != chkAlgBlake2b {
-		return sk, errors.New("Unsupported checksum algorithm")
+		return sk, errors.New("minisign: unsupported checksum algorithm")
+	}
+	// Old unencrypted Ed25519 keys have no checksum, but SLH-DSA keys always do.
+	if sk.SignatureAlgorithm == algSLHDSA && !sk.IsEncrypted() &&
+		subtle.ConstantTimeCompare(secretKeyChecksum(sk.SignatureAlgorithm[:], sk.KeyId[:], sk.SecretKey[:]), sk.Checksum[:]) != 1 {
+		return sk, errors.New("minisign: the secret key is damaged, its checksum doesn't match")
 	}
 	return sk, nil
+}
+
+func secretKeyChecksum(signatureAlgorithm, keyID, secret []byte) []byte {
+	h, _ := blake2b.New256(nil)
+	h.Write(signatureAlgorithm)
+	h.Write(keyID)
+	h.Write(secret)
+	return h.Sum(nil)
 }
 
 // DecodePrivateKey parses a full minisign secret key file (comment line +
@@ -84,7 +99,7 @@ func NewPrivateKey(in string) (PrivateKey, error) {
 func DecodePrivateKey(in string) (PrivateKey, error) {
 	lines := strings.SplitN(in, "\n", 2)
 	if len(lines) < 2 {
-		return PrivateKey{}, errors.New("Incomplete encoded secret key")
+		return PrivateKey{}, errors.New("minisign: incomplete encoded secret key")
 	}
 	sk, err := NewPrivateKey(lines[1])
 	if err != nil {
@@ -131,7 +146,7 @@ func scryptParamsFromLimits(opslimit, memlimit uint64) (N, r, p int, err error) 
 		p = int(maxrp / uint64(r))
 	}
 	if ln >= 63 {
-		return 0, 0, 0, errors.New("Invalid scrypt parameters")
+		return 0, 0, 0, errors.New("minisign: invalid scrypt parameters")
 	}
 	N = 1 << ln
 	return N, r, p, nil
@@ -144,7 +159,7 @@ func (sk *PrivateKey) Decrypt(password string) error {
 		return nil
 	}
 	if string(sk.KDFAlgorithm[:]) != kdfAlgScrypt {
-		return errors.New("Unsupported KDF algorithm")
+		return errors.New("minisign: unsupported KDF algorithm")
 	}
 	N, r, p, err := scryptParamsFromLimits(sk.KDFOpsLimit, sk.KDFMemLimit)
 	if err != nil {
@@ -154,15 +169,15 @@ func (sk *PrivateKey) Decrypt(password string) error {
 	if err != nil {
 		return err
 	}
-	defer wipe(stream)
+	defer clear(stream)
 
-	var keyId [8]byte
+	var keyID [8]byte
 	var secret [64]byte
 	var chk [32]byte
-	defer wipe(secret[:])
-	defer wipe(chk[:])
-	for i := range keyId {
-		keyId[i] = sk.KeyId[i] ^ stream[i]
+	defer clear(secret[:])
+	defer clear(chk[:])
+	for i := range keyID {
+		keyID[i] = sk.KeyId[i] ^ stream[i]
 	}
 	for i := range secret {
 		secret[i] = sk.SecretKey[i] ^ stream[8+i]
@@ -171,15 +186,11 @@ func (sk *PrivateKey) Decrypt(password string) error {
 		chk[i] = sk.Checksum[i] ^ stream[72+i]
 	}
 
-	h, _ := blake2b.New256(nil)
-	h.Write(sk.SignatureAlgorithm[:])
-	h.Write(keyId[:])
-	h.Write(secret[:])
-	expected := h.Sum(nil)
+	expected := secretKeyChecksum(sk.SignatureAlgorithm[:], keyID[:], secret[:])
 	if subtle.ConstantTimeCompare(expected, chk[:]) != 1 {
-		return errors.New("Wrong password")
+		return errors.New("minisign: wrong password")
 	}
-	sk.KeyId = keyId
+	sk.KeyId = keyID
 	sk.SecretKey = secret
 	sk.Checksum = chk
 	sk.KDFAlgorithm = [2]byte{0, 0}
@@ -190,26 +201,18 @@ func (sk *PrivateKey) Decrypt(password string) error {
 // Call this when the key is no longer needed; the buffer will not be usable
 // for signing afterwards.
 func (sk *PrivateKey) Wipe() {
-	wipe(sk.SecretKey[:])
-	wipe(sk.Checksum[:])
-	wipe(sk.KeyId[:])
+	clear(sk.SecretKey[:])
+	clear(sk.Checksum[:])
+	clear(sk.KeyId[:])
 }
 
-func wipe(b []byte) {
-	for i := range b {
-		b[i] = 0
-	}
-}
-
-// isPrintable matches the C reference's is_printable so that trusted comments
-// we emit are accepted when read back.
+// isPrintable matches minisign's own check, so that trusted comments we write can be read back.
 func isPrintable(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '\t' {
-			continue
-		}
-		if c < 0x20 || c >= 0x7f {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r != '\t' && unicode.IsControl(r) {
 			return false
 		}
 	}
@@ -219,7 +222,7 @@ func isPrintable(s string) bool {
 // PublicKey derives the public key from the (decrypted) secret key.
 func (sk *PrivateKey) PublicKey() PublicKey {
 	var pk PublicKey
-	pk.SignatureAlgorithm = [2]byte{'E', 'd'}
+	pk.SignatureAlgorithm = sk.SignatureAlgorithm
 	pk.KeyId = sk.KeyId
 	copy(pk.PublicKey[:], sk.SecretKey[32:64])
 	return pk
@@ -227,132 +230,122 @@ func (sk *PrivateKey) PublicKey() PublicKey {
 
 // SignOptions configures a signing operation.
 type SignOptions struct {
-	// UntrustedComment is written as the first line of the .minisig file.
-	// Empty defaults to "signature from minisign secret key".
+	// UntrustedComment is written as the first line of the signature file.
+	// Empty defaults to "signature from minisign secret key", or "signature from minisign2 secret key" for SLH-DSA keys.
 	UntrustedComment string
 
-	// TrustedComment is signed as part of the global signature.
+	// TrustedComment is signed along with the message.
 	// Empty defaults to "timestamp:<unix>".
+	// SignFile also adds the file name, and "hashed" unless the signature is a legacy one, like the minisign CLI does.
 	TrustedComment string
 
-	// Hashed selects the prehashed signature variant ("ED"), in which the
-	// signature is computed over a Blake2b-512 hash of the message. This is
-	// the recommended mode and is required for streaming signers. When
-	// false, the signature is computed directly over the message bytes
-	// (legacy "Ed" mode).
+	// Hashed makes Ed25519 keys sign a BLAKE2b hash of the message instead of the message itself.
+	// This is the recommended mode, and the only one that doesn't need the whole message in memory.
+	//
+	// SLH-DSA keys always sign a hash, so they ignore this.
 	Hashed bool
+}
+
+func defaultUntrustedComment(signatureAlgorithm [2]byte) string {
+	if signatureAlgorithm == algSLHDSA {
+		return "signature from minisign2 secret key"
+	}
+	return "signature from minisign secret key"
 }
 
 // Sign produces a minisign signature over data. The returned Signature can be
 // serialized with Encode.
 func (sk *PrivateKey) Sign(data []byte, opts SignOptions) (Signature, error) {
-	if opts.Hashed {
-		h, _ := blake2b.New512(nil)
-		h.Write(data)
-		return sk.signRaw(h.Sum(nil), true, opts)
-	}
-	return sk.signRaw(data, false, opts)
+	return sk.sign(messageInMemory(data), "", opts)
 }
 
-func (sk *PrivateKey) signRaw(message []byte, hashed bool, opts SignOptions) (Signature, error) {
+// SignFile is like Sign, for the content of a file.
+// The file is streamed, unless a legacy signature is requested.
+func (sk *PrivateKey) SignFile(file string, opts SignOptions) (Signature, error) {
+	return sk.sign(messageFromFile(file), filepath.Base(file), opts)
+}
+
+func (sk *PrivateKey) sign(msg message, fileName string, opts SignOptions) (Signature, error) {
 	if sk.IsEncrypted() {
-		return Signature{}, errors.New("Secret key is encrypted; call Decrypt first")
+		return Signature{}, errors.New("minisign: the secret key is encrypted, call Decrypt first")
 	}
-	if string(sk.SignatureAlgorithm[:]) != sigAlgEd {
-		return Signature{}, errors.New("Unsupported signature algorithm")
+	var signatureAlgorithm [2]byte
+	switch {
+	case sk.SignatureAlgorithm == algSLHDSA:
+		signatureAlgorithm = algSLHDSA
+	case sk.SignatureAlgorithm != algEd25519:
+		return Signature{}, errors.New("minisign: unsupported signature algorithm")
+	case opts.Hashed:
+		signatureAlgorithm = algEd25519Hashed
+	default:
+		signatureAlgorithm = algEd25519
 	}
 
 	untrusted := opts.UntrustedComment
 	if untrusted == "" {
-		untrusted = defaultSigUntrusted
+		untrusted = defaultUntrustedComment(signatureAlgorithm)
 	}
 	if hasNewline(untrusted) {
-		return Signature{}, errors.New("Untrusted comment must fit on a single line")
+		return Signature{}, errors.New("minisign: the untrusted comment must fit on a single line")
+	}
+	if len(untrusted) > untrustedCommentMaxLen {
+		return Signature{}, fmt.Errorf("minisign: the untrusted comment is longer than %d bytes", untrustedCommentMaxLen)
 	}
 	trusted := opts.TrustedComment
 	if trusted == "" {
 		trusted = fmt.Sprintf("timestamp:%d", time.Now().Unix())
+		if fileName != "" {
+			trusted += "\tfile:" + fileName
+			if signatureAlgorithm != algEd25519 {
+				trusted += "\thashed"
+			}
+		}
 	}
 	if hasNewline(trusted) {
-		return Signature{}, errors.New("Trusted comment must fit on a single line")
+		return Signature{}, errors.New("minisign: the trusted comment must fit on a single line")
 	}
 	if !isPrintable(trusted) {
-		return Signature{}, errors.New("Trusted comment contains unprintable characters")
+		return Signature{}, errors.New("minisign: the trusted comment contains unprintable characters")
 	}
 	if len(trusted) > trustedCommentMaxLen {
-		return Signature{}, errors.New("Trusted comment too long")
+		return Signature{}, fmt.Errorf("minisign: the trusted comment is longer than %d bytes", trustedCommentMaxLen)
+	}
+
+	signed, err := msg(signatureAlgorithm)
+	if err != nil {
+		return Signature{}, err
 	}
 
 	var sig Signature
 	sig.KeyId = sk.KeyId
 	sig.UntrustedComment = commentPrefix + untrusted
 	sig.TrustedComment = trustedPrefix + trusted
-	if hashed {
-		sig.SignatureAlgorithm = [2]byte{'E', 'D'}
-	} else {
-		sig.SignatureAlgorithm = [2]byte{'E', 'd'}
-	}
+	sig.SignatureAlgorithm = signatureAlgorithm
 
-	edSK := ed25519.PrivateKey(sk.SecretKey[:])
-	raw := ed25519.Sign(edSK, message)
-	copy(sig.Signature[:], raw)
-
-	global := make([]byte, 0, len(raw)+len(trusted))
-	global = append(global, raw...)
-	global = append(global, trusted...)
-	copy(sig.GlobalSignature[:], ed25519.Sign(edSK, global))
-
-	return sig, nil
-}
-
-// SignFile signs the contents of a file. In Hashed mode the file is streamed
-// through Blake2b-512 with constant memory; in legacy mode the file is loaded
-// into memory because Ed25519 needs the message twice.
-//
-// If opts.TrustedComment is empty, a default of "timestamp:<unix>\tfile:<base>"
-// (with "\thashed" appended for prehashed signatures) is used — matching what
-// the reference minisign(1) CLI writes.
-func (sk *PrivateKey) SignFile(file string, opts SignOptions) (Signature, error) {
-	if opts.TrustedComment == "" {
-		opts.TrustedComment = defaultTrustedComment(filepath.Base(file), opts.Hashed)
-	}
-	if !opts.Hashed {
-		data, err := os.ReadFile(file)
+	if signatureAlgorithm == algSLHDSA {
+		var optRand [slhdsa.RandomnessSize]byte
+		rand.Read(optRand[:])
+		defer clear(optRand[:])
+		sig.Signature, err = slhdsa.Sign(sk.SecretKey[:], slices.Concat(signed, []byte(trusted)), []byte(slhdsaContext), optRand[:])
 		if err != nil {
 			return Signature{}, err
 		}
-		return sk.signRaw(data, false, opts)
+		return sig, nil
 	}
-	f, err := os.Open(file)
-	if err != nil {
-		return Signature{}, err
-	}
-	defer f.Close()
-	h, _ := blake2b.New512(nil)
-	if _, err := io.Copy(h, f); err != nil {
-		return Signature{}, err
-	}
-	return sk.signRaw(h.Sum(nil), true, opts)
+
+	edSK := ed25519.PrivateKey(sk.SecretKey[:])
+	sig.Signature = ed25519.Sign(edSK, signed)
+	copy(sig.GlobalSignature[:], ed25519.Sign(edSK, slices.Concat(sig.Signature, []byte(trusted))))
+	return sig, nil
 }
 
-func defaultTrustedComment(basename string, hashed bool) string {
-	suffix := ""
-	if hashed {
-		suffix = "\thashed"
-	}
-	return fmt.Sprintf("timestamp:%d\tfile:%s%s", time.Now().Unix(), basename, suffix)
-}
-
-// Encode serializes the signature into the textual minisign .minisig format.
+// Encode serializes the signature into the textual minisign format (.minisig, or .minisig2 for SLH-DSA).
 func (sig Signature) Encode() []byte {
-	bin1 := make([]byte, 0, 74)
-	bin1 = append(bin1, sig.SignatureAlgorithm[:]...)
-	bin1 = append(bin1, sig.KeyId[:]...)
-	bin1 = append(bin1, sig.Signature[:]...)
+	bin1 := slices.Concat(sig.SignatureAlgorithm[:], sig.KeyId[:], sig.Signature)
 
 	untrusted := sig.UntrustedComment
 	if untrusted == "" {
-		untrusted = commentPrefix + defaultSigUntrusted
+		untrusted = commentPrefix + defaultUntrustedComment(sig.SignatureAlgorithm)
 	} else if !strings.HasPrefix(untrusted, commentPrefix) {
 		untrusted = commentPrefix + untrusted
 	}
@@ -368,8 +361,10 @@ func (sig Signature) Encode() []byte {
 	buf.WriteByte('\n')
 	buf.WriteString(trusted)
 	buf.WriteByte('\n')
-	buf.WriteString(base64.StdEncoding.EncodeToString(sig.GlobalSignature[:]))
-	buf.WriteByte('\n')
+	if sig.SignatureAlgorithm != algSLHDSA {
+		buf.WriteString(base64.StdEncoding.EncodeToString(sig.GlobalSignature[:]))
+		buf.WriteByte('\n')
+	}
 	return buf.Bytes()
 }
 

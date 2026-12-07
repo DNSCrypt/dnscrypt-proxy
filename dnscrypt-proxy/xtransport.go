@@ -27,7 +27,6 @@ import (
 	stamps "github.com/jedisct1/go-dnsstamps"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
-	"golang.org/x/net/http2"
 	netproxy "golang.org/x/net/proxy"
 	"golang.org/x/sys/cpu"
 )
@@ -440,10 +439,10 @@ func (xTransport *XTransport) rebuildTransport() {
 		}
 	}
 	transport.TLSClientConfig = &tlsClientConfig
-	if http2Transport, _ := http2.ConfigureTransports(transport); http2Transport != nil {
-		http2Transport.ReadIdleTimeout = timeout
-		http2Transport.AllowHTTP = false
-	}
+	transport.Protocols = new(http.Protocols)
+	transport.Protocols.SetHTTP1(true)
+	transport.Protocols.SetHTTP2(true)
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: timeout}
 	xTransport.transport = transport
 	xTransport.h3Transport = nil
 	if xTransport.http3 && (xTransport.proxyDialer != nil || xTransport.httpProxyFunction != nil) {

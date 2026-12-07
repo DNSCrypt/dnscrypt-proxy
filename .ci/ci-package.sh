@@ -1,28 +1,28 @@
 #! /bin/sh
 
+set -e
+
 PACKAGE_VERSION="$1"
 
 cd dnscrypt-proxy || exit 1
 
-# setup the environment
-
-sudo apt-get update -y
-sudo apt-get install -y wget wine dotnet-sdk-8.0
-sudo dpkg --add-architecture i386 && sudo apt-get update && sudo apt-get install -y wine32
-
-sudo apt-get install -y unzip
+sudo dpkg --add-architecture i386
+sudo apt-get update
+sudo apt-get install -y ca-certificates unzip wget wine wine32:i386
 
 export WINEPREFIX="$HOME"/.wine32
 export WINEARCH=win32
 export WINEDEBUG=-all
 
-wget https://dl.winehq.org/wine/wine-mono/9.4.0/wine-mono-9.4.0-x86.msi
-WINEPREFIX="$HOME/.wine32" WINEARCH=win32 wineboot --init
-WINEPREFIX="$HOME/.wine32" WINEARCH=win32 wine msiexec /i wine-mono-9.4.0-x86.msi
+WINE_MONO_VERSION=11.3.0
+wget -nv -O wine-mono.msi "https://github.com/wine-mono/wine-mono/releases/download/wine-mono-${WINE_MONO_VERSION}/wine-mono-${WINE_MONO_VERSION}-x86.msi"
+WINEDLLOVERRIDES='mscoree,mshtml=' wineboot --init
+wine msiexec /i wine-mono.msi /qn
+rm wine-mono.msi
 
-mkdir "$HOME"/.wine32/drive_c/temp
-mkdir -p "$HOME"/.wine/drive_c/temp
-wget https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip -nv -O wix.zip
+mkdir -p "$WINEPREFIX/drive_c/temp"
+# Keep WiX 3 for candle.exe, light.exe and the WiX 3 schema.
+wget -nv -O wix.zip https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip
 
 unzip wix.zip -d "$HOME"/wix
 rm -f wix.zip

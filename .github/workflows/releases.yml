@@ -46,10 +46,9 @@ jobs:
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: 1
-          check-latest: true
+          go-version-file: 'go.mod'
           cache: false
         id: go
 
@@ -78,20 +77,18 @@ jobs:
           MINISIGN_SK: ${{ secrets.MINISIGN_SK }}
         run: |
           sudo apt-get -y install libsodium-dev
-          MINISIGN_COMMIT=03ebc0dafb08a77e0548e9cbc4668a3588128de5 # 0.12
+          MINISIGN_COMMIT=418af7bf9fbde63300e5cf2149ac9624f9c2473e # 2.0.0
           git init minisign
           git -C minisign remote add origin https://github.com/jedisct1/minisign.git
           git -C minisign fetch --depth 1 origin "$MINISIGN_COMMIT"
           git -C minisign checkout --detach "$MINISIGN_COMMIT"
-          cd minisign/src
-          mkdir -p /tmp/bin
-          cc -O2 -o /tmp/bin/minisign -D_GNU_SOURCE *.c -lsodium
-          cd -
-          /tmp/bin/minisign -v
+          cmake -S minisign -B /tmp/minisign-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/minisign-build
+          /tmp/minisign-build/minisign -v
           echo '#' > /tmp/minisign.key
           echo "$MINISIGN_SK" >> /tmp/minisign.key
           cd dnscrypt-proxy
-          echo | /tmp/bin/minisign -s /tmp/minisign.key -Sm *.tar.gz *.zip
+          echo | /tmp/minisign-build/minisign -s /tmp/minisign.key -Sm ./*.tar.gz ./*.zip
           ls -l dnscrypt-proxy*
 
       - name: Upload artifacts
@@ -130,7 +127,7 @@ jobs:
 
       - name: Create release and upload assets
         id: create_release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         if: startsWith(github.ref, 'refs/tags/') && env.release_exists == 'false'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -148,7 +145,7 @@ jobs:
 
       - name: Upload assets to existing release
         id: upload_to_existing_release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         if: startsWith(github.ref, 'refs/tags/') && env.release_exists == 'true'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

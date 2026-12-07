@@ -187,40 +187,41 @@ tar czpvf dnscrypt-proxy-macos_arm64-${PACKAGE_VERSION:-dev}.tar.gz macos-arm64
 
 # Android
 
-NDK_VER=r20
-curl -LOs https://dl.google.com/android/repository/android-ndk-${NDK_VER}-linux-x86_64.zip
-unzip -q android-ndk-${NDK_VER}-linux-x86_64.zip -d ${HOME}
-rm android-ndk-${NDK_VER}-linux-x86_64.zip
-NDK_TOOLS=${HOME}/android-ndk-${NDK_VER}
-export PATH=${PATH}:${NDK_TOOLS}/toolchains/llvm/prebuilt/linux-x86_64/bin
+set -e
+NDK_VER=r30
+NDK_ARCHIVE="android-ndk-${NDK_VER}-linux.zip"
+NDK_SHA1=5107f898313790e449e87eee2183d9a20602dee9
+# API 24 avoids the extra stack realignment flag needed on older 32-bit x86.
+ANDROID_API=24
 
-go clean
-env CC=armv7a-linux-androideabi19-clang CXX=armv7a-linux-androideabi19-clang++ CGO_ENABLED=1 GOOS=android GOARCH=arm GOARM=7 go build -mod vendor -ldflags="-s -w"
-mkdir android-arm
-ln dnscrypt-proxy android-arm/
-cp ../LICENSE example-dnscrypt-proxy.toml localhost.pem example-*.txt android-arm/
-zip -9 -r dnscrypt-proxy-android_arm-${PACKAGE_VERSION:-dev}.zip android-arm
+NDK_TMP=$(mktemp -d)
+trap 'rm -rf "$NDK_TMP"' EXIT
+curl --fail --location --silent --show-error --retry 3 \
+    --output "$NDK_TMP/$NDK_ARCHIVE" "https://dl.google.com/android/repository/$NDK_ARCHIVE"
+printf '%s  %s\n' "$NDK_SHA1" "$NDK_TMP/$NDK_ARCHIVE" | sha1sum -c -
+unzip -q "$NDK_TMP/$NDK_ARCHIVE" -d "$NDK_TMP"
+NDK_BIN="$NDK_TMP/android-ndk-$NDK_VER/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
-go clean
-env CC=aarch64-linux-android21-clang CXX=aarch64-linux-android21-clang++ CGO_ENABLED=1 GOOS=android GOARCH=arm64 go build -mod vendor -ldflags="-s -w"
-mkdir android-arm64
-ln dnscrypt-proxy android-arm64/
-cp ../LICENSE example-dnscrypt-proxy.toml localhost.pem example-*.txt android-arm64/
-zip -9 -r dnscrypt-proxy-android_arm64-${PACKAGE_VERSION:-dev}.zip android-arm64
+build_android() {
+    arch=$1
+    target="$2$ANDROID_API"
+    abi=$3
+    shift 3
+    android_dir="android-$abi"
 
-go clean
-env CC=i686-linux-android19-clang CXX=i686-linux-android19-clang++ CGO_ENABLED=1 GOOS=android GOARCH=386 go build -mod vendor -ldflags="-s -w"
-mkdir android-i386
-ln dnscrypt-proxy android-i386/
-cp ../LICENSE example-dnscrypt-proxy.toml localhost.pem example-*.txt android-i386/
-zip -9 -r dnscrypt-proxy-android_i386-${PACKAGE_VERSION:-dev}.zip android-i386
+    mkdir "$android_dir"
+    env PATH="$NDK_BIN:$PATH" \
+        CC="clang --target=$target" CXX="clang++ --target=$target" \
+        CGO_ENABLED=1 GOOS=android GOARCH="$arch" "$@" \
+        go build -mod vendor -ldflags="-s -w" -o "$android_dir/dnscrypt-proxy"
+    cp ../LICENSE example-dnscrypt-proxy.toml localhost.pem example-*.txt "$android_dir/"
+    zip -9 -r "dnscrypt-proxy-android_${abi}-${PACKAGE_VERSION:-dev}.zip" "$android_dir"
+}
 
-go clean
-env CC=x86_64-linux-android21-clang CXX=x86_64-linux-android21-clang++ CGO_ENABLED=1 GOOS=android GOARCH=amd64 go build -mod vendor -ldflags="-s -w"
-mkdir android-x86_64
-ln dnscrypt-proxy android-x86_64/
-cp ../LICENSE example-dnscrypt-proxy.toml localhost.pem example-*.txt android-x86_64/
-zip -9 -r dnscrypt-proxy-android_x86_64-${PACKAGE_VERSION:-dev}.zip android-x86_64
+build_android arm armv7a-linux-androideabi arm GOARM=7
+build_android arm64 aarch64-linux-android arm64
+build_android 386 i686-linux-android i386
+build_android amd64 x86_64-linux-android x86_64
 
 # Done
 

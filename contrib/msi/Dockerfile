@@ -1,21 +1,23 @@
-FROM ubuntu:latest
-MAINTAINER dnscrypt-authors
+FROM ubuntu:26.04
+LABEL org.opencontainers.image.authors="dnscrypt-authors"
 
-RUN apt-get update && \
-    apt-get install -y wget wine dotnet-sdk-6.0 && \
-    dpkg --add-architecture i386 && apt-get update && apt-get install -y wine32
-
+RUN dpkg --add-architecture i386 && \
+    apt-get update && \
+    apt-get install -y ca-certificates unzip wget wine wine32:i386 && \
+    rm -rf /var/lib/apt/lists/*
 
 ENV WINEPREFIX=/root/.wine32 WINEARCH=win32 WINEDEBUG=-all
 
-RUN wget https://dl.winehq.org/wine/wine-mono/8.1.0/wine-mono-8.1.0-x86.msi && \
-    WINEPREFIX="$HOME/.wine32" WINEARCH=win32 wineboot --init && \
-    WINEPREFIX="$HOME/.wine32" WINEARCH=win32 wine msiexec /i wine-mono-8.1.0-x86.msi && \
-    mkdir $WINEPREFIX/drive_c/temp && \
-    apt-get install -y unzip && \
-    wget https://github.com/wixtoolset/wix3/releases/download/wix3112rtm/wix311-binaries.zip -nv -O wix.zip && \
-    unzip wix.zip -d /wix && \
-    rm -f wix.zip
+ARG WINE_MONO_VERSION=11.3.0
+RUN wget -nv -O wine-mono.msi "https://github.com/wine-mono/wine-mono/releases/download/wine-mono-${WINE_MONO_VERSION}/wine-mono-${WINE_MONO_VERSION}-x86.msi" && \
+    WINEDLLOVERRIDES='mscoree,mshtml=' wineboot --init && \
+    wine msiexec /i wine-mono.msi /qn && \
+    mkdir -p "$WINEPREFIX/drive_c/temp" && \
+    rm wine-mono.msi
+
+# candle.exe and light.exe are part of WiX 3, not the current WiX CLI.
+RUN wget -nv -O wix.zip https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip && \
+    unzip -q wix.zip -d /wix && \
+    rm wix.zip
 
 WORKDIR /wix
-
