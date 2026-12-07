@@ -87,8 +87,10 @@ jobs:
           /tmp/minisign-build/minisign -v
           echo '#' > /tmp/minisign.key
           echo "$MINISIGN_SK" >> /tmp/minisign.key
+          echo "$MINISIGN2_SK" >> /tmp/minisign2.key
           cd dnscrypt-proxy
-          echo | /tmp/minisign-build/minisign -s /tmp/minisign.key -Sm ./*.tar.gz ./*.zip
+          echo | /tmp/minisign-build/minisign -E -s /tmp/minisign.key -Sm ./*.tar.gz ./*.zip
+          echo | /tmp/minisign-build/minisign -s /tmp/minisign2.key -Sm ./*.tar.gz ./*.zip
           ls -l dnscrypt-proxy*
 
       - name: Upload artifacts
