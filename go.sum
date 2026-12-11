@@ -34,8 +34,8 @@ github.com/jedisct1/go-hpke-compact v0.0.0-20260917221930-f479271ae452 h1:CFx6Ay
 github.com/jedisct1/go-hpke-compact v0.0.0-20260917221930-f479271ae452/go.mod h1:oU4ceiw2iRBZWClwbcoNP6HFk1+JQzDXlK3qJRc8PTE=
 github.com/jedisct1/go-ipcrypt v0.1.2 h1:mi98TjU5WILDkWJH0XENBy4H7m1keJyO12czoDzwp8A=
 github.com/jedisct1/go-ipcrypt v0.1.2/go.mod h1:JRXuLqwfB4L8sZWVPXZXCnZgVKidtu8pgM3IGjAwhLQ=
-github.com/jedisct1/go-minisign v0.3.1 h1:xi5EpUqdypBEouJP9FpMIB9qTwRRto4lS1srOMbbz5w=
-github.com/jedisct1/go-minisign v0.3.1/go.mod h1:vYVVh81Lqe/TP0sPLjiNYcX9Hxy/YSfkUx96lYJeyKo=
+github.com/jedisct1/go-minisign v0.3.2 h1:GdPVqMc81S1i+euTw20w3NczojypesTvmrjcLNjPZ90=
+github.com/jedisct1/go-minisign v0.3.2/go.mod h1:vYVVh81Lqe/TP0sPLjiNYcX9Hxy/YSfkUx96lYJeyKo=
 github.com/jedisct1/go-sieve-cache v0.1.9 h1:W3vUr9VwjXsMSQH+Aah1m+gRhGCar1rLWf4VqRErSQE=
 github.com/jedisct1/go-sieve-cache v0.1.9/go.mod h1:LV8jfNmswZpdMxHc2uu4R+gTe3kH8CGn/sKnKJVnank=
 github.com/jedisct1/xsecretbox v1.0.6 h1:HqkupFNHJbaFrMR3G5NC05qcLqsTuWu7oQ+xlbQF+Z8=
