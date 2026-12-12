@@ -44,6 +44,7 @@ func TestBeginODoHRefreshFailureCooldown(t *testing.T) {
 	if s.beginODoHRefresh("server-a", time.Hour) {
 		t.Fatal("claim should be denied within the failure cooldown")
 	}
+	time.Sleep(time.Nanosecond)
 	if !s.beginODoHRefresh("server-a", time.Nanosecond) {
 		t.Fatal("claim should succeed once the failure cooldown has elapsed")
 	}
@@ -62,6 +63,7 @@ func TestEndODoHRefreshSuccessClearsCooldown(t *testing.T) {
 	if !stamped {
 		t.Fatal("a failed refresh should stamp the failure timestamp")
 	}
+	time.Sleep(time.Nanosecond)
 	if !s.beginODoHRefresh("server-a", time.Nanosecond) {
 		t.Fatal("claim should succeed once the failure cooldown has elapsed")
 	}
