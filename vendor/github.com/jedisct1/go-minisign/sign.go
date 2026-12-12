@@ -59,7 +59,7 @@ func (sk *PrivateKey) IsEncrypted() bool {
 // NewPrivateKey parses a single base64-encoded private key payload.
 func NewPrivateKey(in string) (PrivateKey, error) {
 	var sk PrivateKey
-	bin, err := base64.StdEncoding.DecodeString(trimCarriageReturn(in))
+	bin, err := base64.StdEncoding.DecodeString(strings.TrimRight(in, "\r"))
 	if err != nil || len(bin) != secretKeyLen {
 		return sk, errors.New("minisign: invalid encoded secret key")
 	}
@@ -105,7 +105,7 @@ func DecodePrivateKey(in string) (PrivateKey, error) {
 	if err != nil {
 		return sk, err
 	}
-	sk.UntrustedComment = trimCarriageReturn(lines[0])
+	sk.UntrustedComment = strings.TrimRight(lines[0], "\r")
 	return sk, nil
 }
 
@@ -118,40 +118,6 @@ func NewPrivateKeyFromFile(file string) (PrivateKey, error) {
 	return DecodePrivateKey(string(bin))
 }
 
-// scryptParamsFromLimits ports libsodium's pwhash_scryptsalsa208sha256
-// pickparams logic so that scrypt parameters match what the minisign C
-// reference implementation uses for the same opslimit and memlimit.
-func scryptParamsFromLimits(opslimit, memlimit uint64) (N, r, p int, err error) {
-	if opslimit < 32768 {
-		opslimit = 32768
-	}
-	r = 8
-	pick := func(maxN uint64) int {
-		ln := 1
-		for ln < 63 && uint64(1)<<ln <= maxN/2 {
-			ln++
-		}
-		return ln
-	}
-	var ln int
-	if opslimit < memlimit/32 {
-		ln = pick(opslimit / uint64(r*4))
-		p = 1
-	} else {
-		ln = pick(memlimit / uint64(r*128))
-		maxrp := (opslimit / 4) / (uint64(1) << ln)
-		if maxrp > 0x3fffffff {
-			maxrp = 0x3fffffff
-		}
-		p = int(maxrp / uint64(r))
-	}
-	if ln >= 63 {
-		return 0, 0, 0, errors.New("minisign: invalid scrypt parameters")
-	}
-	N = 1 << ln
-	return N, r, p, nil
-}
-
 // Decrypt decrypts the secret key in place. It is a no-op on an unencrypted
 // key. The passphrase is verified against the stored Blake2b-256 checksum.
 func (sk *PrivateKey) Decrypt(password string) error {
@@ -161,11 +127,28 @@ func (sk *PrivateKey) Decrypt(password string) error {
 	if string(sk.KDFAlgorithm[:]) != kdfAlgScrypt {
 		return errors.New("minisign: unsupported KDF algorithm")
 	}
-	N, r, p, err := scryptParamsFromLimits(sk.KDFOpsLimit, sk.KDFMemLimit)
-	if err != nil {
-		return err
+	// Pick the scrypt parameters like libsodium does, since that's what minisign uses.
+	opslimit, memlimit := max(sk.KDFOpsLimit, 32768), sk.KDFMemLimit
+	r := 8
+	pick := func(maxN uint64) int {
+		ln := 1
+		for ln < 63 && uint64(1)<<ln <= maxN/2 {
+			ln++
+		}
+		return ln
 	}
-	stream, err := scrypt.Key([]byte(password), sk.KDFSalt[:], N, r, p, streamLen)
+	var ln, p int
+	if opslimit < memlimit/32 {
+		ln = pick(opslimit / uint64(r*4))
+		p = 1
+	} else {
+		ln = pick(memlimit / uint64(r*128))
+		p = int(min(opslimit/4/(uint64(1)<<ln), 0x3fffffff) / uint64(r))
+	}
+	if ln >= 63 {
+		return errors.New("minisign: invalid scrypt parameters")
+	}
+	stream, err := scrypt.Key([]byte(password), sk.KDFSalt[:], 1<<ln, r, p, streamLen)
 	if err != nil {
 		return err
 	}
@@ -291,7 +274,7 @@ func (sk *PrivateKey) sign(msg message, fileName string, opts SignOptions) (Sign
 	if untrusted == "" {
 		untrusted = defaultUntrustedComment(signatureAlgorithm)
 	}
-	if hasNewline(untrusted) {
+	if strings.ContainsAny(untrusted, "\r\n") {
 		return Signature{}, errors.New("minisign: the untrusted comment must fit on a single line")
 	}
 	if len(untrusted) > untrustedCommentMaxLen {
@@ -307,7 +290,7 @@ func (sk *PrivateKey) sign(msg message, fileName string, opts SignOptions) (Sign
 			}
 		}
 	}
-	if hasNewline(trusted) {
+	if strings.ContainsAny(trusted, "\r\n") {
 		return Signature{}, errors.New("minisign: the trusted comment must fit on a single line")
 	}
 	if !isPrintable(trusted) {
@@ -377,8 +360,4 @@ func (sig Signature) Encode() []byte {
 // MarshalText implements encoding.TextMarshaler.
 func (sig Signature) MarshalText() ([]byte, error) {
 	return sig.Encode(), nil
-}
-
-func hasNewline(s string) bool {
-	return strings.ContainsAny(s, "\r\n")
 }

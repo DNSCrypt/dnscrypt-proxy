@@ -9,7 +9,8 @@
 
 It fits in a single file and only uses the Go standard library and `x/crypto`.
 
-Suites are currently limited to `X25519-HKDF-SHA256` / `HKDF-SHA-256` / `{AES-{128,256}-GCM, CHACHA20-POLY1305}`; these are very likely to be the most commonly deployed ones for a forseable future.
+Suites are currently limited to `{X25519-HKDF-SHA256, ML-KEM-768, ML-KEM-768+X25519}` / `HKDF-SHA-256` / `{AES-{128,256}-GCM, CHACHA20-POLY1305}`.
+These are very likely to be the most commonly deployed ones for a foreseeable future.
 
 ## Usage
 
@@ -96,7 +97,7 @@ Second parameter is optional associated data.
 
 ## Authenticated modes
 
-Authenticated modes, with or without a PSK are supported.
+Authenticated modes, with or without a PSK, are supported with the X25519 KEM.
 
 Just replace `NewClientContext()` with `NewAuthenticatedClientContext()` and `NewServerContext()` with `NewAuthenticatedServerContext()` for authentication.
 
@@ -131,5 +132,30 @@ secret2, err := serverCtx.Export("description 2");
 ```go
 cipher, err := suite.NewRawCipher(key)
 ```
+
+## Post-quantum KEMs
+
+Two KEMs from [draft-ietf-hpke-pq-05](https://datatracker.ietf.org/doc/draft-ietf-hpke-pq/05/) protect the shared secret against quantum computers:
+
+* `KemMlKem768`: ML-KEM-768 on its own.
+* `KemMlKem768X25519`: ML-KEM-768 combined with X25519, also known as X-Wing.
+  An attacker would have to break both to recover the shared secret.
+
+If you don't have a specific reason to rely on ML-KEM alone, the hybrid one is the safer choice.
+
+```go
+suite, err := NewSuite(KemMlKem768X25519, KdfHkdfSha256, AeadChaCha20Poly1305)
+```
+
+The rest of the API doesn't change, but a few things are different:
+
+* Keys and encapsulated secrets are much larger.
+  With ML-KEM-768, public keys are 1184 bytes and encapsulated secrets are 1088 bytes.
+  With ML-KEM-768+X25519, they are 1216 and 1120 bytes.
+* Secret keys are stored as seeds: 64 bytes for ML-KEM-768, 32 bytes for ML-KEM-768+X25519.
+  They are expanded every time a server context is created.
+* Authenticated modes are not available, since ML-KEM has no equivalent of a static Diffie-Hellman key.
+  To authenticate the client, use a PSK, or sign the messages.
+* `NewClientDeterministicContext()` requires a 32-byte seed with ML-KEM-768, and a 64-byte seed with ML-KEM-768+X25519.
 
 ## That's it!

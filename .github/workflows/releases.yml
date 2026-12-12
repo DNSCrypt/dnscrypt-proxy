@@ -78,7 +78,7 @@ jobs:
           MINISIGN2_SK: ${{ secrets.MINISIGN2_SK }}
         run: |
           sudo apt-get -y install libsodium-dev
-          MINISIGN_COMMIT=418af7bf9fbde63300e5cf2149ac9624f9c2473e # 2.0.0
+          MINISIGN_COMMIT=b9f8a1081cf14b19db99268af3a03288a9bd3f63 # 2.0.1
           git init minisign
           git -C minisign remote add origin https://github.com/jedisct1/minisign.git
           git -C minisign fetch --depth 1 origin "$MINISIGN_COMMIT"

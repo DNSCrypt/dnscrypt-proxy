@@ -16,9 +16,9 @@ require (
 	github.com/jedisct1/dlog v0.0.0-20241212093805-3c5fd791b405
 	github.com/jedisct1/go-clocksmith v0.0.0-20260103230147-eff3e038eebd
 	github.com/jedisct1/go-dnsstamps v0.0.0-20260518121737-6579dc73e4a2
-	github.com/jedisct1/go-hpke-compact v0.0.0-20260917221930-f479271ae452
+	github.com/jedisct1/go-hpke-compact v0.10.0
 	github.com/jedisct1/go-ipcrypt v0.1.2
-	github.com/jedisct1/go-minisign v0.3.1
+	github.com/jedisct1/go-minisign v0.3.2
 	github.com/jedisct1/go-sieve-cache v0.1.9
 	github.com/jedisct1/xsecretbox v1.0.6
 	github.com/k-sone/critbitgo v1.4.0
@@ -27,9 +27,9 @@ require (
 	github.com/oneregex/revera/go v0.0.0-20261014081440-64b07f96fe82
 	github.com/powerman/check v1.14.1
 	github.com/quic-go/quic-go v0.66.0
-	golang.org/x/crypto v0.60.0
-	golang.org/x/net v0.63.0
-	golang.org/x/sys v0.50.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
 )
 
@@ -37,5 +37,5 @@ require (
 	github.com/hashicorp/go-syslog v1.0.1 // indirect
 	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
 )

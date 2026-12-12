@@ -87,10 +87,6 @@ func DecodePublicKey(in string) (PublicKey, error) {
 	return NewPublicKey(lines[1])
 }
 
-func trimCarriageReturn(input string) string {
-	return strings.TrimRight(input, "\r")
-}
-
 // DecodeSignature parses a .minisig or .minisig2 file.
 // SLH-DSA signatures only have three lines.
 func DecodeSignature(in string) (Signature, error) {
@@ -99,7 +95,7 @@ func DecodeSignature(in string) (Signature, error) {
 	if len(lines) < 3 {
 		return signature, errors.New("minisign: incomplete encoded signature")
 	}
-	signature.UntrustedComment = trimCarriageReturn(lines[0])
+	signature.UntrustedComment = strings.TrimRight(lines[0], "\r")
 	bin1, err := base64.StdEncoding.DecodeString(lines[1])
 	if err != nil || len(bin1) < 10 {
 		return signature, errors.New("minisign: invalid encoded signature")
@@ -114,7 +110,7 @@ func DecodeSignature(in string) (Signature, error) {
 	if len(signature.Signature) != signatureLen {
 		return signature, errors.New("minisign: invalid encoded signature")
 	}
-	signature.TrustedComment = trimCarriageReturn(lines[2])
+	signature.TrustedComment = strings.TrimRight(lines[2], "\r")
 	if signature.SignatureAlgorithm == algSLHDSA {
 		return signature, nil
 	}
@@ -149,9 +145,8 @@ func NewSignatureFromFile(file string) (Signature, error) {
 	return DecodeSignature(string(bin))
 }
 
-// A message returns what a signature covers: a hash of the message, or the message itself for legacy signatures.
-//
-// Signing and verifying only call it once everything else has been checked, so that mistakes show up before a large file is read.
+// A message returns what gets signed: a hash of the message, or the message itself for legacy signatures.
+// It's only called once everything else checks out, so mistakes show up before reading a large file.
 type message func(signatureAlgorithm [2]byte) ([]byte, error)
 
 func newMessageHash(signatureAlgorithm [2]byte) hash.Hash {
@@ -194,7 +189,7 @@ func messageFromFile(file string) message {
 	}
 }
 
-func (publicKey *PublicKey) checkSignature(signature *Signature) error {
+func (publicKey *PublicKey) verify(msg message, signature Signature) error {
 	switch signature.SignatureAlgorithm {
 	case algEd25519, algEd25519Hashed:
 		if publicKey.SignatureAlgorithm != algEd25519 {
@@ -212,13 +207,6 @@ func (publicKey *PublicKey) checkSignature(signature *Signature) error {
 	}
 	if !strings.HasPrefix(signature.TrustedComment, trustedPrefix) {
 		return errors.New("minisign: unexpected format for the trusted comment")
-	}
-	return nil
-}
-
-func (publicKey *PublicKey) verify(msg message, signature Signature) error {
-	if err := publicKey.checkSignature(&signature); err != nil {
-		return err
 	}
 	signed, err := msg(signature.SignatureAlgorithm)
 	if err != nil {
