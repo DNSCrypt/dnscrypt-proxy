@@ -1,6 +1,6 @@
 /*
 Package dns implements a full featured interface to the Domain Name System - DNS (RFC 1033, 1034, 1035, 4033,
-4034, 4035). Both server- and client-side programming is supported.
+4034, and, 4035). Both server- and client-side programming is supported.
 
 The package allows complete control over what is sent out to the DNS. The API follows the less-is-more
 principle, by presenting a small, clean interface.
@@ -43,7 +43,7 @@ Each of these sections contain a []RR. Basic use pattern for accessing the rdata
 		// do something with t.TXT.Txt
 	}
 
-Or if you sent an NSID EDNS0 option:
+Or if you sent an [NSID] [EDNS0] option:
 
 	if n, ok := r.Pseudo[0].(*dns.NSID); ok {
 		// do something with n.Nsid

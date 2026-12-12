@@ -215,6 +215,9 @@ func (c *Client) ExchangeWithConn(ctx context.Context, m *Msg, conn net.Conn) (r
 	// Only here we check the ID from r, it should match.
 	c.Lock()
 	ok := c.done(r.ID, conn)
+	if !ok {
+		c.done(m.ID, conn) // Failed, remove m.ID from outstanding, we return an error anyway.
+	}
 	c.Unlock()
 
 	if !ok {
