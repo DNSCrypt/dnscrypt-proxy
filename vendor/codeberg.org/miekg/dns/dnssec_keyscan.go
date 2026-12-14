@@ -263,7 +263,7 @@ func (kl *klexer) Next() (dnslex.Lex, bool) {
 	)
 
 	for x, ok := kl.readByte(); ok; x, ok = kl.readByte() {
-		l.Line, l.Column = kl.line, kl.column
+		l.Line, l.Column = kl.line, uint32(kl.column)
 
 		switch x {
 		case ':':

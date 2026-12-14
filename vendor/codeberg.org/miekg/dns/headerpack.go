@@ -1,6 +1,8 @@
 package dns
 
 import (
+	"encoding/binary"
+
 	"codeberg.org/miekg/dns/internal/pack"
 	"codeberg.org/miekg/dns/internal/unpack"
 	"codeberg.org/miekg/dns/pkg/dnsnet"
@@ -15,12 +17,16 @@ func unpackHeader(h *Header, msg *dnsnet.String, msgBuf []byte) (typ, rdlength u
 	if err != nil {
 		return 0, 0, err
 	}
-	if !msg.ReadUint16(&typ) ||
-		!msg.ReadUint16(&h.Class) ||
-		!msg.ReadUint32(&h.TTL) ||
-		!msg.ReadUint16(&rdlength) {
-		return typ, rdlength, unpack.ErrTruncatedMessage
+	// One check for the fixed part of the header, instead of one for each of its four fields.
+	b := msg.String
+	if len(b) < rrHeaderSize {
+		return 0, 0, unpack.ErrTruncatedMessage
 	}
+	typ = binary.BigEndian.Uint16(b)
+	h.Class = binary.BigEndian.Uint16(b[2:])
+	h.TTL = binary.BigEndian.Uint32(b[4:])
+	rdlength = binary.BigEndian.Uint16(b[8:])
+	msg.String = b[rrHeaderSize:]
 	return typ, rdlength, nil
 }
 

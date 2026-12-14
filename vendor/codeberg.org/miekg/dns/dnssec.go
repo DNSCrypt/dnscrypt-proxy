@@ -43,7 +43,7 @@ const (
 	ED448
 	SM2SM3                // See RFC 9563.
 	MLDSA44               // See draft-westerbaan-dnssec-mldsa.
-	ECCGOST12  uint8 = 23 // See RFC 9558
+	ECCGOST12  uint8 = 23 // See RFC 9558.
 	INDIRECT   uint8 = 252
 	PRIVATEDNS uint8 = 253 // Private (experimental keys).
 	PRIVATEOID uint8 = 254
