@@ -1,5 +1,10 @@
 // Package svcb deals with all the intricacies of the SVCB/HTTPS RR. All the sub-types ([Pair]) used in
 // the RR are defined here.
+//
+// RFC 9460 allows the pairs in any order in a zone file, but in the wire format they must be in ascending key order, and
+// each key may be used only once. This package does not sort or deduplicate: the pairs, and the keys in [MANDATORY], are
+// used in the order they are given, also when they come from a zone file. Give them in ascending order. Pairs that
+// are out of order are an error when packing.
 package svcb
 
 import (
@@ -11,6 +16,7 @@ import (
 
 	"codeberg.org/miekg/dns/internal/ddd"
 	"codeberg.org/miekg/dns/internal/reverse"
+	"codeberg.org/miekg/dns/pkg/dnsnet"
 )
 
 // Keys as defined in RFC 9460.
@@ -28,6 +34,8 @@ const (
 	KeyReserved uint16 = 65535
 )
 
+const key = "key"
+
 // Pair defines a key=value pair for the SVCB RR type. An SVCB RR can have multiple pairs appended to it.
 // The numerical key code is derived from the type, see [PairToKey].
 type Pair interface {
@@ -36,19 +44,28 @@ type Pair interface {
 	Clone() Pair    // Clone returns a deep copy of the Pair.
 }
 
-// KeyToString return the string representation for k.  For KeyReserved the empty string is returned. For
-// unknown keys "key"+value is returned, see section 2.1 of RFC 9460.
-func KeyToString(k uint16) string {
-	if k == KeyReserved {
-		return ""
-	}
-	if s, ok := keyToString[k]; ok {
-		return s
-	}
-	return "key" + strconv.Itoa(int(k))
+// The Packer interface defines the Pack and Unpack methods to convert to and from wire-format. This identical
+// to the [codeberg.org/miekg/dns.Packer] interface for RRs.
+type Packer interface {
+	Pack([]byte, int) (int, error)
+	Unpack(*dnsnet.String) error
 }
 
-var keyToString = map[uint16]string{
+// Parser is used for custom SVCB [Pair] that are parsed from their text presentation. Note this interface is
+// kept identical to [codeberg.org/miekg/Parser], but tokens will only have a single token in token[0] and
+// origin is currently unused, even for all currently defined keys.
+type Parser interface {
+	Parse(tokens []string, origin string) error
+}
+
+// Type is used to implement private [Pair] for SVCB records.
+type Typer interface {
+	Type() uint16
+}
+
+// KeyToString convert the key value to it's text presentation. See svcbutil.KeyToString for a convience
+// function.
+var KeyToString = map[uint16]string{
 	KeyMandatory:     "mandatory",
 	KeyAlpn:          "alpn",
 	KeyNoDefaultALPN: "no-default-alpn",
@@ -60,73 +77,35 @@ var keyToString = map[uint16]string{
 	KeyOhttp:         "ohttp",
 }
 
-// StringtoKey is the reverse of KeyToString and takes keyXXXX into account.
-func StringToKey(s string) uint16 {
-	if k, ok := stringToKey[s]; ok {
-		return k
-	}
-	if strings.HasPrefix(s, "key") {
-		k, _ := strconv.Atoi(s[3:])
-		return uint16(k)
-	}
-	return KeyReserved
-}
+// StringToKey is the reverse of KeyToString.
+var StringToKey = reverse.Map(KeyToString)
 
-var stringToKey = reverse.Map(keyToString)
-
-// KeyToPair converts the key value to a Pair constructor function.
-func KeyToPair(k uint16) func() Pair {
-	switch k {
-	case KeyMandatory:
-		return func() Pair { return new(MANDATORY) }
-	case KeyAlpn:
-		return func() Pair { return new(ALPN) }
-	case KeyNoDefaultALPN:
-		return func() Pair { return new(NODEFAULTALPN) }
-	case KeyPort:
-		return func() Pair { return new(PORT) }
-	case KeyIPv4Hint:
-		return func() Pair { return new(IPV4HINT) }
-	case KeyEchConfig:
-		return func() Pair { return new(ECHCONFIG) }
-	case KeyIPv6Hint:
-		return func() Pair { return new(IPV6HINT) }
-	case KeyDohPath:
-		return func() Pair { return new(DOHPATH) }
-	case KeyOhttp:
-		return func() Pair { return new(OHTTP) }
-	case KeyReserved:
-		return func() Pair { return nil }
-	default:
-		return func() Pair { return &LOCAL{KeyCode: k} }
-	}
+// KeyToPair converts the key value to a Pair constructor function. See svcbutil.KeyToPair for a convience
+// function.
+var KeyToPair = map[uint16]func() Pair{
+	KeyMandatory:     func() Pair { return new(MANDATORY) },
+	KeyAlpn:          func() Pair { return new(ALPN) },
+	KeyNoDefaultALPN: func() Pair { return new(NODEFAULTALPN) },
+	KeyPort:          func() Pair { return new(PORT) },
+	KeyIPv4Hint:      func() Pair { return new(IPV4HINT) },
+	KeyEchConfig:     func() Pair { return new(ECHCONFIG) },
+	KeyIPv6Hint:      func() Pair { return new(IPV6HINT) },
+	KeyDohPath:       func() Pair { return new(DOHPATH) },
+	KeyOhttp:         func() Pair { return new(OHTTP) },
+	KeyReserved:      func() Pair { return nil },
 }
 
 // PairToKey is the reverse of KeyToPair.
-func PairToKey(p Pair) uint16 {
-	switch p := p.(type) {
-	case *MANDATORY:
-		return KeyMandatory
-	case *ALPN:
-		return KeyAlpn
-	case *NODEFAULTALPN:
-		return KeyNoDefaultALPN
-	case *PORT:
-		return KeyPort
-	case *IPV4HINT:
-		return KeyIPv4Hint
-	case *ECHCONFIG:
-		return KeyEchConfig
-	case *IPV6HINT:
-		return KeyIPv6Hint
-	case *DOHPATH:
-		return KeyDohPath
-	case *OHTTP:
-		return KeyOhttp
-	case *LOCAL:
-		return p.KeyCode
-	}
-	return KeyReserved
+var PairToKey = map[Pair]uint16{
+	&MANDATORY{}:     KeyMandatory,
+	&ALPN{}:          KeyAlpn,
+	&NODEFAULTALPN{}: KeyNoDefaultALPN,
+	&PORT{}:          KeyPort,
+	&IPV4HINT{}:      KeyIPv4Hint,
+	&ECHCONFIG{}:     KeyEchConfig,
+	&IPV6HINT{}:      KeyIPv6Hint,
+	&DOHPATH{}:       KeyDohPath,
+	&OHTTP{}:         KeyOhttp,
 }
 
 // MANDATORY pair adds to required keys that must be interpreted for the RR
@@ -148,13 +127,16 @@ func PairToKey(p Pair) uint16 {
 //	t := &svcb.ALPN{Alpn: []string{"xmpp-client"}}
 //	s.Value = append(s.Value, t)
 type MANDATORY struct {
-	Key []uint16
+	Key []uint16 // Key must be in ascending order, this is not checked when packing.
 }
 
 func (s *MANDATORY) String() string {
 	str := make([]string, len(s.Key))
 	for i, e := range s.Key {
-		str[i] = KeyToString(e)
+		str[i] = keyToString(e)
+		if e == KeyReserved { // has no name
+			str[i] = key + "65535"
+		}
 	}
 	return strings.Join(str, ",")
 }

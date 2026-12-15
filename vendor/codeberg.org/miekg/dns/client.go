@@ -169,11 +169,11 @@ func (c *Client) ExchangeWithConn(ctx context.Context, m *Msg, conn net.Conn) (r
 
 	r = &Msg{Data: m.Data}
 	m.Data = m.Data[:0]
-	if len(r.Data) < int(m.UDPSize) {
-		r.Data = append(r.Data, make([]byte, (int(m.UDPSize)-len(r.Data)))...)
+	if l := MsgPrefixSize + int(m.UDPSize); len(r.Data) < l {
+		r.Data = append(r.Data, make([]byte, l-len(r.Data))...)
 	}
-	if len(r.Data) < MinMsgSize {
-		r.Data = append(r.Data, make([]byte, MinMsgSize-len(r.Data))...)
+	if l := MsgPrefixSize + MinMsgSize; len(r.Data) < l {
+		r.Data = append(r.Data, make([]byte, l-len(r.Data))...)
 	}
 
 	conn.SetReadDeadline(time.Now().Add(c.ReadTimeout))
@@ -215,6 +215,9 @@ func (c *Client) ExchangeWithConn(ctx context.Context, m *Msg, conn net.Conn) (r
 	// Only here we check the ID from r, it should match.
 	c.Lock()
 	ok := c.done(r.ID, conn)
+	if !ok {
+		c.done(m.ID, conn) // Failed, remove m.ID from outstanding, we return an error anyway.
+	}
 	c.Unlock()
 
 	if !ok {

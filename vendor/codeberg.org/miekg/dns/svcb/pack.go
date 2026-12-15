@@ -34,6 +34,17 @@ func _pack(p Pair, msg []byte, off int) (int, error) {
 	case *LOCAL:
 		return x.pack(msg, off)
 	}
+
+	// Maybe an external SvcParamKey, check if Packer.
+	if x, ok := p.(Packer); ok {
+		var err error
+		off, err = packTLV(p, msg, off)
+		if err != nil {
+			return 0, err
+		}
+		return x.Pack(msg, off)
+	}
+
 	return 0, fmt.Errorf("dns: no svcb pack defined")
 }
 
@@ -61,6 +72,12 @@ func _unpack(p Pair, data *dnsnet.String) error {
 	case *LOCAL:
 		return x.unpack(data)
 	}
+
+	// Maybe an external SvcParamKey, check if Packer.
+	if x, ok := p.(Packer); ok {
+		return x.Unpack(data)
+	}
+
 	return fmt.Errorf("dns: no svcb unpack defined")
 }
 
@@ -268,7 +285,7 @@ func (s *LOCAL) unpack(sc *dnsnet.String) error {
 }
 
 func packTLV(p Pair, msg []byte, off int) (off1 int, err error) {
-	key := PairToKey(p)
+	key := pairToKey(p)
 	length := uint16(p.Len()) - tlv // now here we do the rdata length, not the 4 octets we encoding here
 	off, err = pack.Uint16(key, msg, off)
 	if err != nil {

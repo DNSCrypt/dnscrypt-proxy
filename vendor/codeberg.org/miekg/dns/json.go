@@ -52,11 +52,17 @@ func MarshalJSON(rrs ...RR) ([]byte, error) {
 }
 
 // UnmarshalJSON returns the [RR] from the JSON (RFC 8427) object. If class (CLASS, or CLASSname) is not set, [ClassINET] is assumed.
+// Invalid name (NAME) return an error, if the name was relative it is made absolute.
 func UnmarshalJSON(data []byte) ([]RR, error) {
 	jrr := &dnsjson.RR{}
 	if err := json.Unmarshal(data, jrr); err != nil {
 		return nil, err
 	}
+	if !dnsutilIsName(jrr.Name) {
+		return nil, fmt.Errorf("bad owner name")
+	}
+	jrr.Name = dnsutilFqdn(jrr.Name)
+
 	rrs := make([]RR, 1)
 	if len(jrr.RRset) > 0 {
 		rrs = make([]RR, len(jrr.RRset))

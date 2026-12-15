@@ -141,7 +141,7 @@ func (s *INCLUDEDELEGPARAM) unpack(sc *dnsnet.String) error {
 }
 
 func packTLV(p Info, msg []byte, off int) (off1 int, err error) {
-	key := InfoToKey(p)
+	key := infoToKey(p)
 	length := uint16(p.Len()) - tlv // now here we do the rdata length, not the 4 octets we encoding here
 	off, err = pack.Uint16(key, msg, off)
 	if err != nil {

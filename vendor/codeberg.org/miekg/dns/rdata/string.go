@@ -5,10 +5,10 @@ import (
 	"strconv"
 	"strings"
 
-	"codeberg.org/miekg/dns/deleg"
+	"codeberg.org/miekg/dns/deleg/delegutil"
 	"codeberg.org/miekg/dns/internal/dnsstring"
 	"codeberg.org/miekg/dns/pkg/pool"
-	"codeberg.org/miekg/dns/svcb"
+	"codeberg.org/miekg/dns/svcb/svcbutil"
 )
 
 func (rd RRSIG) String() string {
@@ -599,8 +599,8 @@ func (rd SVCB) String() string {
 	sprintData(&sb, strconv.Itoa(int(rd.Priority)), rd.Target)
 	for _, p := range rd.Value {
 		sb.WriteByte(' ')
-		k := svcb.PairToKey(p)
-		sb.WriteString(svcb.KeyToString(k))
+		k := svcbutil.PairToKey(p)
+		sb.WriteString(svcbutil.KeyToString(k))
 		sb.WriteByte('=')
 		sb.WriteByte('"')
 		sb.WriteString(p.String())
@@ -615,8 +615,8 @@ func (rd DELEG) String() string {
 	sb := builderPool.Get()
 	for _, i := range rd.Value {
 		sb.WriteByte(' ')
-		k := deleg.InfoToKey(i)
-		sb.WriteString(deleg.KeyToString(k))
+		k := delegutil.InfoToKey(i)
+		sb.WriteString(delegutil.KeyToString(k))
 		sb.WriteByte('=')
 		sb.WriteByte('"')
 		sb.WriteString(i.String())

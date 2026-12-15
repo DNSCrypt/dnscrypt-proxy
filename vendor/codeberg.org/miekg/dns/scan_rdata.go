@@ -6,10 +6,12 @@ import (
 	"strings"
 
 	"codeberg.org/miekg/dns/deleg"
+	"codeberg.org/miekg/dns/deleg/delegutil"
 	"codeberg.org/miekg/dns/internal/dnslex"
 	"codeberg.org/miekg/dns/internal/dnsstring"
 	"codeberg.org/miekg/dns/rdata"
 	"codeberg.org/miekg/dns/svcb"
+	"codeberg.org/miekg/dns/svcb/svcbutil"
 )
 
 func parseHINFO(rd *rdata.HINFO, c *dnslex.Lexer, _ string) error {
@@ -65,7 +67,10 @@ func parseNAPTR(rd *rdata.NAPTR, c *dnslex.Lexer, o string) error {
 		return &ParseError{err: "bad NAPTR Order", lex: l}
 	}
 
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NAPTR Order", lex: l}
+	}
 	l, _ = c.Next() // dnslex.String
 	rd.Preference, err = dnsstring.AtoiUint16(l.Token)
 	if err != nil || l.Value == dnslex.Error {
@@ -73,7 +78,10 @@ func parseNAPTR(rd *rdata.NAPTR, c *dnslex.Lexer, o string) error {
 	}
 
 	// Flags
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NAPTR Preference", lex: l}
+	}
 	l, _ = c.Next() // dnslex.Quote
 	if l.Value != dnslex.Quote {
 		return &ParseError{err: "bad NAPTR Flags", lex: l}
@@ -93,7 +101,10 @@ func parseNAPTR(rd *rdata.NAPTR, c *dnslex.Lexer, o string) error {
 	}
 
 	// Service
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NAPTR Flags", lex: l}
+	}
 	l, _ = c.Next() // dnslex.Quote
 	if l.Value != dnslex.Quote {
 		return &ParseError{err: "bad NAPTR Service", lex: l}
@@ -113,7 +124,10 @@ func parseNAPTR(rd *rdata.NAPTR, c *dnslex.Lexer, o string) error {
 	}
 
 	// Regexp
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NAPTR Service", lex: l}
+	}
 	l, _ = c.Next() // dnslex.Quote
 	if l.Value != dnslex.Quote {
 		return &ParseError{err: "bad NAPTR Regexp", lex: l}
@@ -133,7 +147,10 @@ func parseNAPTR(rd *rdata.NAPTR, c *dnslex.Lexer, o string) error {
 	}
 
 	// After quote no space??
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NAPTR Regexp", lex: l}
+	}
 	l, _ = c.Next() // dnslex.String
 	rd.Replacement = dnsutilAbsolute(l.Token, o)
 	if l.Value == dnslex.Error || rd.Replacement == "" {
@@ -158,7 +175,10 @@ func parseLOC(rd *rdata.LOC, c *dnslex.Lexer, _ string) error {
 	}
 	rd.Latitude = rd.Latitude * 1000 * 60 * 60
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad LOC Latitude", lex: l}
+	}
 	// Either number, 'N' or 'S'
 	l, _ = c.Next()
 	if rd.Latitude, ok = locCheckNorth(l.Token, rd.Latitude); ok {
@@ -170,14 +190,20 @@ func parseLOC(rd *rdata.LOC, c *dnslex.Lexer, _ string) error {
 		rd.Latitude += 1000 * 60 * uint32(i)
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad LOC Latitude minutes", lex: l}
+	}
 	l, _ = c.Next()
 	if i, err := strconv.ParseFloat(l.Token, 64); err != nil || l.Value == dnslex.Error || i < 0 || i >= 60 {
 		return &ParseError{err: "bad LOC Latitude seconds", lex: l}
 	} else {
-		rd.Latitude += uint32(1000 * i)
+		rd.Latitude += uint32(1000*i + 0.5)
 	}
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad LOC Latitude seconds", lex: l}
+	}
 	// Either number, 'N' or 'S'
 	l, _ = c.Next()
 	if rd.Latitude, ok = locCheckNorth(l.Token, rd.Latitude); ok {
@@ -188,14 +214,20 @@ func parseLOC(rd *rdata.LOC, c *dnslex.Lexer, _ string) error {
 
 East:
 	// East
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad LOC Longitude", lex: l}
+	}
 	l, _ = c.Next()
 	if i, err := dnsstring.AtoiUint32(l.Token); err != nil || l.Value == dnslex.Error || i > 180 {
 		return &ParseError{err: "bad LOC Longitude", lex: l}
 	} else {
 		rd.Longitude = 1000 * 60 * 60 * uint32(i)
 	}
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad LOC Longitude", lex: l}
+	}
 	// Either number, 'E' or 'W'
 	l, _ = c.Next()
 	if rd.Longitude, ok = locCheckEast(l.Token, rd.Longitude); ok {
@@ -206,14 +238,20 @@ East:
 	} else {
 		rd.Longitude += 1000 * 60 * uint32(i)
 	}
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad LOC Longitude minutes", lex: l}
+	}
 	l, _ = c.Next()
 	if i, err := strconv.ParseFloat(l.Token, 64); err != nil || l.Value == dnslex.Error || i < 0 || i >= 60 {
 		return &ParseError{err: "bad LOC Longitude seconds", lex: l}
 	} else {
-		rd.Longitude += uint32(1000 * i)
+		rd.Longitude += uint32(1000*i + 0.5)
 	}
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad LOC Longitude seconds", lex: l}
+	}
 	// Either number, 'E' or 'W'
 	l, _ = c.Next()
 	if rd.Longitude, ok = locCheckEast(l.Token, rd.Longitude); ok {
@@ -223,7 +261,10 @@ East:
 	return &ParseError{err: "bad LOC Longitude East/West", lex: l}
 
 Altitude:
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad LOC Altitude", lex: l}
+	}
 	l, _ = c.Next()
 	if l.Token == "" || l.Value == dnslex.Error {
 		return &ParseError{err: "bad LOC Altitude", lex: l}
@@ -283,21 +324,32 @@ func parseHIP(rd *rdata.HIP, c *dnslex.Lexer, o string) error {
 		return &ParseError{err: "bad HIP PublicKeyAlgorithm", lex: l}
 	}
 
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad HIP PublicKeyAlgorithm", lex: l}
+	}
 	l, _ = c.Next() // dnslex.String
 	if l.Token == "" || l.Value == dnslex.Error {
 		return &ParseError{err: "bad HIP Hit", lex: l}
 	}
 	rd.Hit = l.Token // This can not contain spaces, see RFC 5205 Section 6.
-	rd.HitLength = uint8(len(rd.Hit)) / 2
+	rd.HitLength = uint8(len(rd.Hit) / 2)
 
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad HIP Hit", lex: l}
+	}
 	l, _ = c.Next() // dnslex.String
 	if l.Token == "" || l.Value == dnslex.Error {
 		return &ParseError{err: "bad HIP PublicKey", lex: l}
 	}
 	rd.PublicKey = l.Token // This cannot contain spaces
-	rd.PublicKeyLength = uint16(base64.StdEncoding.DecodedLen(len(rd.PublicKey)))
+	// The length on the wire is that of the decoded key, DecodedLen also counts the padding.
+	pk, err := base64.StdEncoding.DecodeString(rd.PublicKey)
+	if err != nil {
+		return &ParseError{err: "bad HIP PublicKey", lex: l}
+	}
+	rd.PublicKeyLength = uint16(len(pk))
 
 	// RendezvousServers (if any)
 	l, _ = c.Next()
@@ -333,7 +385,10 @@ func parseCERT(rd *rdata.CERT, c *dnslex.Lexer, o string) (err error) {
 		return &ParseError{err: "bad CERT Type", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad CERT Type", lex: l}
+	}
 
 	l, _ = c.Next()
 	rd.KeyTag, err = dnsstring.AtoiUint16(l.Token)
@@ -341,7 +396,10 @@ func parseCERT(rd *rdata.CERT, c *dnslex.Lexer, o string) (err error) {
 		return &ParseError{err: "bad CERT KeyTag", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad CERT KeyTag", lex: l}
+	}
 
 	l, _ = c.Next()
 	algOk := true
@@ -353,7 +411,10 @@ func parseCERT(rd *rdata.CERT, c *dnslex.Lexer, o string) (err error) {
 		return &ParseError{err: "bad CERT Algorithm", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad CERT Algorithm", lex: l}
+	}
 
 	rd.Certificate, err = remainder(c, "bad CERT Certificate")
 	return err
@@ -367,7 +428,10 @@ func parseCSYNC(rd *rdata.CSYNC, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad CSYNC Serial", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad CSYNC Serial", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Flags, err = dnsstring.AtoiUint16(l.Token)
 	if err != nil {
@@ -388,14 +452,17 @@ func parseRRSIG(rd *rdata.RRSIG, c *dnslex.Lexer, o string) error {
 	rd.TypeCovered, ok = StringToType[l.Token]
 	if !ok {
 		if !strings.HasPrefix(l.Token, "TYPE") {
-			return &ParseError{err: "bad RRSIG Typecovered", lex: l}
+			return &ParseError{err: "bad RRSIG TypeCovered", lex: l}
 		}
 		if rd.TypeCovered, ok = dnslex.TypeToInt(l.Token); !ok {
-			return &ParseError{err: "bad RRSIG Typecovered", lex: l}
+			return &ParseError{err: "bad RRSIG TypeCovered", lex: l}
 		}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad RRSIG TypeCovered", lex: l}
+	}
 	l, _ = c.Next()
 	if l.Value == dnslex.Error {
 		return &ParseError{err: "bad RRSIG Algorithm", lex: l}
@@ -407,21 +474,30 @@ func parseRRSIG(rd *rdata.RRSIG, c *dnslex.Lexer, o string) error {
 		}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad RRSIG Algorithm", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Labels, err = dnsstring.AtoiUint8(l.Token)
 	if err != nil || l.Value == dnslex.Error {
 		return &ParseError{err: "bad RRSIG Labels", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad RRSIG Labels", lex: l}
+	}
 	l, _ = c.Next()
 	rd.OrigTTL, err = dnsstring.AtoiUint32(l.Token)
 	if err != nil || l.Value == dnslex.Error {
 		return &ParseError{err: "bad RRSIG OrigTTL", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad RRSIG OrigTTL", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Expiration, err = dnsutilStringToTime(l.Token)
 	if err != nil {
@@ -431,7 +507,10 @@ func parseRRSIG(rd *rdata.RRSIG, c *dnslex.Lexer, o string) error {
 		}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad RRSIG Expiration", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Inception, err = dnsutilStringToTime(l.Token)
 	if err != nil {
@@ -441,14 +520,20 @@ func parseRRSIG(rd *rdata.RRSIG, c *dnslex.Lexer, o string) error {
 		}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad RRSIG Inception", lex: l}
+	}
 	l, _ = c.Next()
 	rd.KeyTag, err = dnsstring.AtoiUint16(l.Token)
 	if err != nil {
 		return &ParseError{err: "bad RRSIG KeyTag", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad RRSIG KeyTag", lex: l}
+	}
 	l, _ = c.Next()
 	rd.SignerName = dnsutilAbsolute(l.Token, o)
 	if l.Value == dnslex.Error || rd.SignerName == "" {
@@ -481,14 +566,20 @@ func parseNSEC3(rd *rdata.NSEC3, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad NSEC3 Hash", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NSEC Hash", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Flags, err = dnsstring.AtoiUint8(l.Token)
 	if err != nil || l.Value == dnslex.Error {
 		return &ParseError{err: "bad NSEC3 Flags", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NSEC3 Flags", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Iterations, err = dnsstring.AtoiUint16(l.Token)
 	if err != nil || l.Value == dnslex.Error {
@@ -501,7 +592,7 @@ func parseNSEC3(rd *rdata.NSEC3, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad NSEC3 Salt", lex: l}
 	}
 	if l.Token != "-" {
-		rd.SaltLength = uint8(len(l.Token)) / 2
+		rd.SaltLength = uint8(len(l.Token) / 2)
 		rd.Salt = l.Token
 	}
 
@@ -528,14 +619,20 @@ func parseNSEC3PARAM(rd *rdata.NSEC3PARAM, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad NSEC3PARAM Hash", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NSEC3PARAM Hash", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Flags, err = dnsstring.AtoiUint8(l.Token)
 	if err != nil || l.Value == dnslex.Error {
 		return &ParseError{err: "bad NSEC3PARAM Flags", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad NSEC3PARAM Flags", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Iterations, err = dnsstring.AtoiUint16(l.Token)
 	if err != nil || l.Value == dnslex.Error {
@@ -611,14 +708,20 @@ func parseGPOS(rd *rdata.GPOS, c *dnslex.Lexer, _ string) error {
 	}
 	rd.Longitude = l.Token
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad GPOS Longitude", lex: l}
+	}
 	l, _ = c.Next()
 	if _, err = strconv.ParseFloat(l.Token, 64); err != nil || l.Value == dnslex.Error {
 		return &ParseError{err: "bad GPOS Latitude", lex: l}
 	}
 	rd.Latitude = l.Token
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad GPOS Latitude", lex: l}
+	}
 	l, _ = c.Next()
 	if _, err = strconv.ParseFloat(l.Token, 64); err != nil || l.Value == dnslex.Error {
 		return &ParseError{err: "bad GPOS Altitude", lex: l}
@@ -633,7 +736,10 @@ func parseRFC3597(rd *rdata.RFC3597, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad RFC3597 Rdata", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad RFC3597 Rdata", lex: l}
+	}
 	l, _ = c.Next()
 	rdlength, err := strconv.ParseUint(l.Token, 10, 16)
 	if err != nil || l.Value == dnslex.Error {
@@ -669,14 +775,20 @@ func parseURI(rd *rdata.URI, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad URI Priority", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad URI Priority", lex: l}
+	}
 	l, _ = c.Next()
 	rd.Weight, err = dnsstring.AtoiUint16(l.Token)
 	if err != nil || l.Value == dnslex.Error {
 		return &ParseError{err: "bad URI Weight", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad URI Weight", lex: l}
+	}
 	s, err := remainderSlice(c, "bad URI Target")
 	if err != nil {
 		return err
@@ -708,14 +820,20 @@ func parseCAA(rd *rdata.CAA, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad CAA Flag", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad CAA Flag", lex: l}
+	}
 	l, _ = c.Next()
 	if l.Value != dnslex.String {
 		return &ParseError{err: "bad CAA Tag", lex: l}
 	}
 	rd.Tag = l.Token
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad CAA Tag", lex: l}
+	}
 	s, err := remainderSlice(c, "bad CAA Value")
 	if err != nil {
 		return err
@@ -736,7 +854,10 @@ func parseTKEY(rd *rdata.TKEY, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad TKEY Algorithm", lex: l}
 	}
 	rd.Algorithm = l.Token
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad TKEY Algorithm", lex: l}
+	}
 
 	// Get the key length and key values
 	l, _ = c.Next()
@@ -745,13 +866,19 @@ func parseTKEY(rd *rdata.TKEY, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad TKEY KeySize", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad TKEY KeySize", lex: l}
+	}
 	l, _ = c.Next()
 	if l.Value != dnslex.String {
 		return &ParseError{err: "bad TKEY Key", lex: l}
 	}
 	rd.Key = l.Token
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad TKEY Key", lex: l}
+	}
 
 	// Get the otherdata length and string data
 	l, _ = c.Next()
@@ -760,7 +887,10 @@ func parseTKEY(rd *rdata.TKEY, c *dnslex.Lexer, _ string) error {
 		return &ParseError{err: "bad TKEY OtherLen", lex: l}
 	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad TKEY OtherLen", lex: l}
+	}
 	l, _ = c.Next()
 	if l.Value != dnslex.String {
 		return &ParseError{err: "bad TKEY OtherData", lex: l}
@@ -810,7 +940,7 @@ func parseSVCB(rd *rdata.SVCB, c *dnslex.Lexer, o string) error {
 			if err != nil {
 				return &ParseError{wrappedErr: err, err: "bad SVCB Pairs", lex: l}
 			}
-			pairFn := svcb.KeyToPair(svcb.StringToKey(key))
+			pairFn := svcbutil.KeyToPair(svcbutil.StringToKey(key))
 			if pairFn == nil {
 				return &ParseError{file: l.Token, err: "bad SVCB Key", lex: l}
 			}
@@ -857,7 +987,7 @@ func parseDELEG(rd *rdata.DELEG, c *dnslex.Lexer, o string) error {
 				return &ParseError{wrappedErr: err, err: "bad DELEG Infos", lex: l}
 			}
 
-			infoFn := deleg.KeyToInfo(deleg.StringToKey(key))
+			infoFn := delegutil.KeyToInfo(delegutil.StringToKey(key))
 			if infoFn == nil {
 				return &ParseError{file: l.Token, err: "bad DELEG Key", lex: l}
 			}
@@ -899,9 +1029,10 @@ func parsekeyvalue(c *dnslex.Lexer, l dnslex.Lex, canHaveNextKey *bool) (key, va
 			return key, value, nil
 		}
 
-		// We have a key and an equality sign. Maybe we have nothing after "=" or we have a double quote.
-		l, _ = c.Next()
-		if l.Value == dnslex.Quote {
+		// We have a key and an equality sign. Maybe we have nothing after "=" or we have a double quote. Only
+		// the quote belongs to this key, so peek.
+		if c.Peek().Value == dnslex.Quote {
+			c.Next()
 			// Only needed when value ends with double quotes. Any value starting with dnslex.Quote ends with it.
 			*canHaveNextKey = false
 
@@ -924,23 +1055,43 @@ func parsekeyvalue(c *dnslex.Lexer, l dnslex.Lex, canHaveNextKey *bool) (key, va
 
 func parseDSYNC(rd *rdata.DSYNC, c *dnslex.Lexer, o string) error {
 	var err error
+	var ok bool
 	l, _ := c.Next()
-	rd.Type = StringToType[l.Token]
+	rd.Type, ok = StringToType[l.Token]
+	if !ok {
+		if !strings.HasPrefix(l.Token, "TYPE") {
+			return &ParseError{err: "bad DSYNC Type", lex: l}
+		}
+		if rd.Type, ok = dnslex.TypeToInt(l.Token); !ok {
+			return &ParseError{err: "bad DSYNC Type", lex: l}
+		}
+	}
 
-	c.Next() // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad DSYNC Type", lex: l}
+	}
 	l, _ = c.Next()
 	if strings.ToUpper(l.Token) == "NOTIFY" || l.Token == "1" {
 		rd.Scheme = 1
+	} else {
+		return &ParseError{err: "bad DSYNC Scheme"}
 	}
 
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad DSYNC Scheme", lex: l}
+	}
 	l, _ = c.Next() // dnslex.String
 	rd.Port, err = dnsstring.AtoiUint16(l.Token)
 	if err != nil {
 		return &ParseError{err: "bad DSYNC Port"}
 	}
 
-	c.Next()        // dnslex.Blank
+	l, _ = c.Next()
+	if l.Value != dnslex.Blank {
+		return &ParseError{err: "bad DSYNC Port", lex: l}
+	}
 	l, _ = c.Next() // dnslex.String
 	rd.Target = dnsutilAbsolute(l.Token, o)
 	if l.Value == dnslex.Error || rd.Target == "" {

@@ -9,7 +9,7 @@ import (
 
 // Parse parses the value b into the [Info] i. Basic usage:
 //
-//	infoFn := deleg.KeyToInfo(deleg.StringToKey(key))
+//	infoFn := deleg.KeyToInfo[delegutil.StringToKey(key)]
 //	info := infoFn()
 //	err := deleg.Parse(info, b, origin)
 func Parse(i Info, b, o string) error {
@@ -22,6 +22,14 @@ func Parse(i Info, b, o string) error {
 		return x.parse(b, o)
 	case *INCLUDEDELEGPARAM:
 		return x.parse(b, o)
+	}
+
+	if x, ok := i.(Parser); ok {
+		err := x.Parse([]string{b}, o)
+		if err != nil {
+			return err
+		}
+		return nil
 	}
 	return fmt.Errorf("no deleg parse defined")
 }
