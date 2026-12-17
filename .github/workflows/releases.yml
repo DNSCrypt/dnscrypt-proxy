@@ -88,6 +88,7 @@ jobs:
           /tmp/minisign-build/minisign -v
           echo '#' > /tmp/minisign.key
           echo "$MINISIGN_SK" >> /tmp/minisign.key
+          echo '#' > /tmp/minisign2.key
           echo "$MINISIGN2_SK" >> /tmp/minisign2.key
           cd dnscrypt-proxy
           echo | /tmp/minisign-build/minisign -s /tmp/minisign.key -Sm ./*.tar.gz ./*.zip
@@ -144,6 +145,7 @@ jobs:
             dnscrypt-proxy/*.zip
             dnscrypt-proxy/*.tar.gz
             dnscrypt-proxy/*.minisig
+            dnscrypt-proxy/*.minisig2
             dnscrypt-proxy/*.msi
 
       - name: Upload assets to existing release
@@ -159,4 +161,5 @@ jobs:
             dnscrypt-proxy/*.zip
             dnscrypt-proxy/*.tar.gz
             dnscrypt-proxy/*.minisig
+            dnscrypt-proxy/*.minisig2
             dnscrypt-proxy/*.msi
