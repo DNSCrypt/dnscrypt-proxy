@@ -175,8 +175,9 @@ func (plugin *PluginBlockUndelegated) Init(proxy *Proxy) error {
 	suffixes := critbitgo.NewTrie()
 	for _, line := range undelegatedSet {
 		pattern := StringReverse(line)
-		suffixes.Insert([]byte(pattern), true)
+		suffixes.Insert([]byte(pattern), uint16(dns.RcodeNameError))
 	}
+	suffixes.Insert([]byte(StringReverse("resolver.arpa")), uint16(dns.RcodeSuccess))
 	plugin.suffixes = suffixes
 	return nil
 }
@@ -191,13 +192,13 @@ func (plugin *PluginBlockUndelegated) Reload() error {
 
 func (plugin *PluginBlockUndelegated) Eval(pluginsState *PluginsState, msg *dns.Msg) error {
 	revQname := StringReverse(pluginsState.qName)
-	match, _, found := plugin.suffixes.LongestPrefix([]byte(revQname))
+	match, rcode, found := plugin.suffixes.LongestPrefix([]byte(revQname))
 	if !found {
 		return nil
 	}
 	if len(match) == len(revQname) || revQname[len(match)] == '.' {
 		synth := EmptyResponseFromMessage(msg)
-		synth.Rcode = dns.RcodeNameError
+		synth.Rcode = rcode.(uint16)
 		pluginsState.synthResponse = synth
 		pluginsState.action = PluginsActionSynth
 		pluginsState.returnCode = PluginsReturnCodeSynth
