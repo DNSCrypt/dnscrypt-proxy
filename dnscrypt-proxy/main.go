@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	AppVersion            = "2.1.21"
+	AppVersion            = "2.1.22"
 	DefaultConfigFileName = "dnscrypt-proxy.toml"
 )
 
