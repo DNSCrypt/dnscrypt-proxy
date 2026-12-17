@@ -1,3 +1,40 @@
+# Version 2.1.22
+  - Resolver lists can now be signed with post-quantum Minisign 2 keys. For
+ these keys, signatures are downloaded from `.minisig2` files. The example
+ configuration now uses the new key. Release archives are also signed with
+ Minisign 2.
+  - Queries for `resolver.arpa`, used by clients to discover encrypted
+ resolvers (RFC 9462), are now answered locally with an empty response
+ instead of being forwarded to upstream servers.
+  - HTTP/3 is now disabled when `proxy` or `http_proxy` is set, as QUIC
+ connections didn't go through the proxy.
+  - Certificate hashes in ODoH relay stamps are now enforced.
+  - The cache no longer serves responses fetched with the CD bit set to other
+ clients. Stale responses served after an upstream failure are not cached
+ again as fresh responses, and the failing server is now penalized.
+  - UDP retries to DNSCrypt servers now work. Previously, the first attempt
+ used up the whole timeout.
+  - Clients that don't support EDNS now get truncated responses instead of
+ responses larger than 512 bytes.
+  - Updated resolver lists are now used as soon as they are downloaded.
+  - Cloaking a name to a host that has no records of the requested type now
+ returns an empty response instead of SERVFAIL. An invalid cloaking rule no
+ longer causes the whole file to be rejected.
+  - IP rules now match IPv6 addresses written in any form, and wildcard IP
+ rules fall back to shorter prefixes. Inline comments containing `#` are
+ now properly stripped in all rule files. Patterns with backslash escapes now
+ work on Windows.
+  - DNS64 prefixes must now be IPv6 /32, /40, /48, /56, /64 or /96 prefixes,
+ and startup fails otherwise. Synthesized responses now follow RFC 6147 more
+ closely regarding error responses and TTLs.
+  - Captive portal rules now work when the network probe is disabled.
+  - The legacy `fallback_resolvers` setting is honored again.
+  - The monitoring dashboard now computes queries per second over a sliding
+ window, keeps updating when the proxy is idle, and no longer drops its
+ WebSocket connection every two minutes. Invalid `prometheus_path` and TLS
+ settings are now reported at startup.
+  - The local DoH server now returns proper HTTP error codes.
+
 # Version 2.1.21
   - Wildcard UDP listeners now reply from the address that received the query
  on platforms that support UDP packet information.
