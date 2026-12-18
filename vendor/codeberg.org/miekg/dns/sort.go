@@ -45,6 +45,19 @@ func (set RRset) Swap(i, j int)      { set[i], set[j] = set[j], set[i] }
 func CompareName(a, b string) int {
 	// See https://bert-hubert.blogspot.com/2015/10/how-to-do-fast-canonical-ordering-of.html
 	// Also exact copy of dnsutil/common.go
+
+	// The empty string is not a name, but it can be in a RR that has no rdata. It sorts before every name, and
+	// is only equal to itself, not to the root. Without this check the slicing below is out of range.
+	if a == "" || b == "" {
+		if a == b {
+			return 0
+		}
+		if a == "" {
+			return -1
+		}
+		return 1
+	}
+
 	lasta := len(a)
 	lastb := len(b)
 	for {

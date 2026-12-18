@@ -23,13 +23,12 @@ func SIG0Sign(m *Msg, k SIG0Signer, options *SIG0Option) error {
 		return fmt.Errorf("%w: %s", ErrNoSIG0, "sign")
 	}
 
-	isPseudo := m.isPseudo() - 1 // should be 1 (only the tsig) or 2 (opt + tsig)
-	arcount := setArcount(m, isPseudo)
+	arcount := setArcount(m)
 	if arcount == -1 {
 		return fmt.Errorf("%w: %s", ErrNoSIG0, "sign")
 	}
 
-	signature, err := k.Sign(s, m.Data, *options)
+	signature, err := k.Sign(s, m.Data[MsgPrefixSize:], *options)
 	if err != nil {
 		return err
 	}
@@ -43,8 +42,9 @@ func SIG0Sign(m *Msg, k SIG0Signer, options *SIG0Option) error {
 	}
 	sbuf = sbuf[:off]
 	m.Data = append(m.Data, sbuf...)
+	m.setLen()
 
-	pack.Uint16(uint16(arcount+1), m.Data, msgArcount) // and +1 after we done for the new and improved TSIG that is added
+	pack.Uint16(uint16(arcount+1), m.Data[MsgPrefixSize:], msgArcount) // and +1 after we done for the new and improved TSIG that is added
 	return nil
 }
 
@@ -61,15 +61,14 @@ func SIG0Verify(m *Msg, y *KEY, k SIG0Signer, options *SIG0Option) error {
 		return fmt.Errorf("%w: %s", ErrNoSIG0, "verify")
 	}
 
-	isPseudo := m.isPseudo() - 1
-	arcount := setArcount(m, isPseudo)
+	arcount := setArcount(m)
 	if arcount == -1 {
 		return fmt.Errorf("%w: %s", ErrNoSIG0, "verify")
 	}
 
-	err := k.Verify(s, m.Data, *options)
+	err := k.Verify(s, m.Data[MsgPrefixSize:], *options)
 
-	pack.Uint16(uint16(arcount+1), m.Data, msgArcount) // restore arcount
+	pack.Uint16(uint16(arcount+1), m.Data[MsgPrefixSize:], msgArcount) // restore arcount
 	return err
 }
 

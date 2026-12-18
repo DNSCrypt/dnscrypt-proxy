@@ -369,7 +369,7 @@ func zunpack(rr RR, s *dnsnet.String, msgBuf []byte) error {
 	}
 	// if here, we don't have the RR in our pkg, check if it does Packer.
 	if x, ok := rr.(Packer); ok {
-		return x.Unpack(s.String)
+		return x.Unpack(s)
 	}
 	return fmt.Errorf("dns: no unpack defined")
 }

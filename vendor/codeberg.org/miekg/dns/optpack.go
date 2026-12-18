@@ -45,7 +45,7 @@ func unpackOPT(s *dnsnet.String) ([]EDNS0, error) {
 func packOPT(options []EDNS0, msg []byte, off int) (int, error) {
 	for i := range options {
 		l := options[i].Len()
-		if off+l >= len(msg) {
+		if off+l > len(msg) {
 			return len(msg), pack.ErrBuf
 		}
 		code := RRToCode(options[i])

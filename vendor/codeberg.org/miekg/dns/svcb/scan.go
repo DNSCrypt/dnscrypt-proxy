@@ -13,7 +13,7 @@ import (
 
 // Parse parses the value b into the [Pair] p. Basic usage:
 //
-//	pairFn := svcb.KeyToPair(svcb.StringToKey(key))
+//	pairFn := svcb.KeyToPair[svcbutil.StringToKey(key)]
 //	pair := pairFn()
 //	err := svcb.Parse(pair, b, origin)
 func Parse(p Pair, b, o string) error {
@@ -39,6 +39,15 @@ func Parse(p Pair, b, o string) error {
 	case *LOCAL:
 		return x.parse(b)
 	}
+
+	if x, ok := p.(Parser); ok {
+		err := x.Parse([]string{b}, o)
+		if err != nil {
+			return err
+		}
+		return nil
+	}
+
 	return fmt.Errorf("no svcb parse defined")
 }
 
@@ -47,7 +56,7 @@ func (s *MANDATORY) parse(b string) error {
 	for len(b) > 0 {
 		var key string
 		key, b, _ = strings.Cut(b, ",")
-		keys = append(keys, StringToKey(key))
+		keys = append(keys, stringToKey(key))
 	}
 	s.Key = keys
 	return nil

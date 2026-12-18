@@ -1,12 +1,15 @@
 package dns
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"codeberg.org/miekg/dns/pkg/pool"
@@ -47,9 +50,9 @@ type MsgAcceptFunc func(m *Msg) MsgAcceptAction
 //
 //   - Isn't a request, returns [MsgIgnore].
 //   - Has more than a single "RR" in the question section, returns [MsgReject].
+//   - Is a query for RRSIGs, returns [MsgReject].
 //   - Has an opcode that isn't recognized, returns [MsgRejectNotImplemented]. This also clears m's header
 //     bits.
-//   - Is a query for RRSIGs, returns [MsgRejectRefused].
 //
 // Note this function is called before the entire message is unpacked. We've seen the header and the question.
 func DefaultMsgAcceptFunc(m *Msg) MsgAcceptAction {
@@ -67,7 +70,7 @@ func DefaultMsgAcceptFunc(m *Msg) MsgAcceptAction {
 		return MsgReject
 	}
 	if _, ok := m.Question[0].(*RRSIG); ok {
-		return MsgRejectRefused
+		return MsgReject
 	}
 	return MsgAccept
 }
@@ -93,7 +96,7 @@ type Server struct {
 	// ListenFunc takes a *Server and modifies it. This function is called after the listener is set up, but
 	// before it is used, as such this can be used to wrap the listeners.
 	ListenFunc func(*Server)
-	// TLS connection configuration. Use for DOT (DNS over TCP). Not NextProtos must have "dot", for this to
+	// TLS connection configuration. Use for DOT (DNS over TCP). Note NextProtos must have "dot", for this to
 	// work with DOT clients. See [NextProtos].
 	TLSConfig *tls.Config
 	// UDP "Listener" that is used. If PacketConn is set before Serve is called, its value will be used a no
@@ -127,13 +130,14 @@ type Server struct {
 	NotifyShutdownFunc func(context.Context)
 
 	// MsgPool is the default [Pooler] used for allocations. When creating a non-default pool it must be at
-	// least as large as the configured UDPSize.
+	// least as large as the configured UDPSize plus [MsgPrefixSize].
 	MsgPool pool.Pooler
 
 	ctx      context.Context // server wide context to signal shutdown to running handlers
 	cancel   context.CancelFunc
 	exited   chan struct{}
 	shutdown chan bool
+	serving  atomic.Bool
 
 	// Whether to set the SO_REUSEPORT socket option, allowing multiple listeners to be bound to a single address.
 	// It is only supported on certain GOOSes and when using ListenAndServe.
@@ -171,7 +175,7 @@ func (srv *Server) init() {
 		srv.IdleTimeout = 3 * time.Second
 	}
 	if srv.MsgPool == nil {
-		srv.MsgPool = pool.New(srv.UDPSize)
+		srv.MsgPool = pool.New(MsgPrefixSize + srv.UDPSize)
 	}
 
 	srv.ctx, srv.cancel = context.WithCancel(context.Background())
@@ -187,6 +191,8 @@ func (srv *Server) ListenAndServe() (err error) {
 		addr = ":domain"
 	}
 	srv.init()
+	srv.serving.Store(true)
+	defer srv.serving.Store(false)
 
 	defer func() {
 		if err != nil {
@@ -195,8 +201,8 @@ func (srv *Server) ListenAndServe() (err error) {
 	}()
 
 	buf := srv.MsgPool.Get()
-	if len(buf) < srv.UDPSize {
-		err = &Error{err: fmt.Sprintf("MsgPool size (%d) should be larger or equal to UDPSize (%d)", len(buf), srv.UDPSize)}
+	if len(buf) < MsgPrefixSize+srv.UDPSize {
+		err = &Error{err: fmt.Sprintf("MsgPool size (%d) should be larger or equal to UDPSize + %d (%d)", len(buf), MsgPrefixSize, MsgPrefixSize+srv.UDPSize)}
 		return err
 	}
 	srv.MsgPool.Put(buf)
@@ -246,9 +252,13 @@ func (srv *Server) ListenAndServe() (err error) {
 	return err
 }
 
-// Shutdown shuts down a server. After a call to Shutdown, ListenAndServe will return.
+// Shutdown shuts down a server. After a call to Shutdown, ListenAndServe will return. It is a noop if
+// ListenAndServe is not running.
 // A context.Context may be passed to limit how long to wait for connections to terminate. Not used at the moment.
 func (srv *Server) Shutdown(ctx context.Context) {
+	if !srv.serving.CompareAndSwap(true, false) {
+		return
+	}
 	srv.cancel()
 	if srv.Listener != nil {
 		srv.Listener.Close()
@@ -265,6 +275,11 @@ func (srv *Server) Shutdown(ctx context.Context) {
 	<-srv.exited
 }
 
+// closed reports whether err is a socket closed by something other than Shutdown.
+func (srv *Server) closed(err error) bool {
+	return errors.Is(err, net.ErrClosed) && srv.ctx.Err() == nil
+}
+
 // listenTCP starts a TCP listener for the server.
 func (srv *Server) listenTCP(ln net.Listener) {
 	if f := srv.NotifyStartedFunc; f != nil {
@@ -277,6 +292,11 @@ func (srv *Server) listenTCP(ln net.Listener) {
 		default:
 			conn, err := ln.Accept()
 			if err != nil {
+				if srv.closed(err) {
+					wg.Wait()
+					close(srv.exited)
+					return
+				}
 				continue
 			}
 			go srv.serveTCP(&wg, conn)
@@ -292,9 +312,9 @@ func (srv *Server) listenTCP(ln net.Listener) {
 // If this is a not a const, but var, or worse a field in [Server] it's about 10k qps *slower*.
 // cd cmd/reflect; go test -v -count=1 # check the perf values, 15 does 360K on my M2 8-core with Asahi Linux
 
-// BatchSize controls the maximum of packets we should read using recvmmsg(2), via ReadBatch, a tradeoff
-// needs to be made with how much memory needs to be pre-allocated and how fast things should go. It is
-// experimentally set to 20.
+// BatchSize controls the maximum of packets we should read and using recvmmsg(2)/sendmmsg(2), via
+// Read/WriteBatch, a tradeoff needs to be made with how much memory needs to be pre-allocated and how fast
+// things should go. It is experimentally set to 20.
 const BatchSize = 20
 
 // Serve a new TCP connection. ServeUDP is split out in server_no_recvmmsg.go and server_recvmmsg.go.
@@ -309,18 +329,22 @@ func (srv *Server) serveTCP(wg *sync.WaitGroup, conn net.Conn) {
 	readtimeout := srv.ReadTimeout
 	hijacked := false
 
+	br := bufio.NewReaderSize(conn, 4096)
+
 	for q := 0; q < limit || limit == -1; q++ {
-		conn.SetReadDeadline(time.Now().Add(readtimeout))
+		if br.Buffered() == 0 { // only (re)set the deadline when we are about to read from the socket
+			conn.SetDeadline(time.Now().Add(readtimeout))
+		}
 
 		r := &Msg{Data: srv.MsgPool.Get()}
-		if _, err := r.ReadFrom(conn); err != nil {
+		if _, err := r.ReadFrom(br); err != nil {
 			srv.MsgPool.Put(r.Data)
 			break
 		}
 
-		if limit == 1 {
-			// This is the only query on this connection, serve it inline so a Hijack() done by the
-			// handler is visible before we decide to close the connection.
+		if q == limit-1 {
+			// This is the last query on this connection, serve it inline so the reply is written, and a
+			// Hijack() done by the handler is visible, before we decide to close the connection.
 			srv.serveDNS(w, r)
 		} else {
 			wg.Add(1) // no wg.Go to prevent defer usage

@@ -60,7 +60,7 @@ func (e *ParseError) Error() (s string) {
 		e.err = e.wrappedErr.Error()
 	}
 	s += "dns: " + e.err + ": " + strconv.QuoteToASCII(e.lex.Token) + " at line: " +
-		strconv.Itoa(e.lex.Line) + ":" + strconv.Itoa(e.lex.Column)
+		strconv.Itoa(e.lex.Line) + ":" + strconv.Itoa(int(e.lex.Column))
 	return
 }
 
@@ -102,6 +102,7 @@ func Read(r io.Reader) (RR, error) { return read(r, "") }
 
 func read(r io.Reader, file string) (RR, error) {
 	zp := NewZoneParser(r, ".", file)
+	zp.c.Exact() // we read a single RR, leave the rest in r, for a next call
 	zp.SetDefaultTTL(3600)
 	zp.SkipDirectives = true
 	rr, _ := zp.Next()
@@ -152,11 +153,13 @@ func readData(r io.Reader, rrtype uint16, origin ...string) (RDATA, error) {
 // Callers should not assume all returned data in a [RR] is
 // syntactically correct, e.g. illegal base64 in [RRSIG]s will be returned as-is.
 type ZoneParser struct {
-	h Header // rr header as we parse
-	t uint16 // type as we parse, not stored in the header
+	h     Header // rr header as we parse
+	owner string // the owner name as it is in the zone, that h.Name was made of
+	t     uint16 // type as we parse, not stored in the header
 
 	includeDepth       uint8
 	generateDisallowed bool
+	generateEmpty      *dnslex.Lex // set in a $GENERATE sub parser, until it returns an RR
 
 	r io.Reader
 	c *dnslex.Lexer
@@ -169,19 +172,16 @@ type ZoneParser struct {
 	// IncludeAllowFunc tells if and how includes are allowed.
 	IncludeAllowFunc
 
-	// IncludeFS provides an [fs.FS] to use when looking for the target of $INCLUDE directives.
-	// If nil, [os.Open] will be used.
+	// IncludeFS provides an [fs.FS] to use when looking for the target of $INCLUDE directives. If nil,
+	// [os.Open] will be used.
 	//
-	// When it is an on-disk FS, the ability of $INCLUDE to reach files from
-	// outside its root directory depends upon the FS implementation.  For
-	// instance, [os.DirFS] will refuse to open paths like "../../etc/passwd",
-	// however it will still follow links which may point anywhere on the system.
+	// When it is an on-disk FS, the ability of $INCLUDE to reach files from outside its root directory
+	// depends upon the FS implementation.  For instance, [os.DirFS] will refuse to open paths like
+	// "../../etc/passwd", however it will still follow links which may point anywhere on the system.
 	//
-	// FS paths are slash-separated on all systems, even Windows.  $INCLUDE paths
-	// containing other characters such as backslash and colon may be accepted as
-	// valid, but those characters will never be interpreted by an FS
-	// implementation as path element separators.  See [fs.ValidPath] for more
-	// details.
+	// FS paths are slash-separated on all systems, even Windows.  $INCLUDE paths containing other characters
+	// such as backslash and colon may be accepted as valid, but those characters will never be interpreted by
+	// an FS implementation as path element separators.  See [fs.ValidPath] for more details.
 	IncludeFS fs.FS
 
 	origin string
@@ -189,7 +189,7 @@ type ZoneParser struct {
 	path   string // full path of file
 
 	parseErr *ParseError
-	defttl   *ttlState
+	defttl   ttlState
 
 	// sub is used to parse $INCLUDE files and $GENERATE directives.
 	// Next, by calling subNext, forwards the resulting RRs from this
@@ -214,17 +214,26 @@ func NewZoneParser(r io.Reader, origin, file string) *ZoneParser {
 	return &ZoneParser{
 		c:                dnslex.New(r, StringToType, StringToClass),
 		IncludeAllowFunc: DefaultIncludeAllowFunc,
-		defttl:           &ttlState{3600, false},
+		defttl:           ttlState{3600, false},
 		parseErr:         pe,
 		origin:           origin,
 		file:             file,
-		path:             func() string { p, _ := filepath.Abs(file); return p }(),
 	}
 }
 
 // SetDefaultTTL sets the parsers default TTL to ttl.
 func (zp *ZoneParser) SetDefaultTTL(ttl uint32) {
-	zp.defttl = &ttlState{ttl, false}
+	zp.defttl = ttlState{ttl, false}
+}
+
+// abs resolves the parser's file name.
+func (zp *ZoneParser) abs() string {
+	if zp.path == "" {
+		if zp.file != "" {
+			zp.path, _ = filepath.Abs(zp.file)
+		}
+	}
+	return zp.path
 }
 
 // Err returns the first non-EOF error that was encountered by the ZoneParser.
@@ -239,6 +248,11 @@ func (zp *ZoneParser) Err() error {
 		}
 	}
 
+	// The lexer stopped on an error, and no one looked at it, as otherwise parseErr would be set.
+	if l, ok := zp.c.Failed(); ok {
+		return &ParseError{file: zp.file, err: l.Token, lex: l}
+	}
+
 	return zp.c.Err()
 }
 
@@ -249,6 +263,7 @@ func (zp *ZoneParser) setParseError(err string, l dnslex.Lex) (RR, bool) {
 
 func (zp *ZoneParser) subNext() (RR, bool) {
 	if rr, ok := zp.sub.Next(); ok {
+		zp.sub.generateEmpty = nil
 		return rr, true
 	}
 
@@ -264,13 +279,20 @@ func (zp *ZoneParser) subNext() (RR, bool) {
 		return nil, false
 	}
 
+	// A $GENERATE that gave no RRs is an error. Without this a zone can make us recurse, via the zp.Next
+	// below, once for each such directive and run out of stack.
+	if l := zp.sub.generateEmpty; l != nil {
+		zp.sub = nil
+		return zp.setParseError("no RRs from $GENERATE directive", *l)
+	}
+
 	zp.sub = nil
 	return zp.Next()
 }
 
 // Next advances the parser to the next RR in the zone file and returns the ([RR], true).
 // It will return (nil, false) when the parsing stops, either by reaching the end of the input or an
-// error. After Next returns (nil, false), the Err method will return any error that occurred during parsing.
+// error. After Next returns (nil, false), the [ZoneParser.Err] method will return any error that occurred during parsing.
 func (zp *ZoneParser) Next() (RR, bool) {
 	if zp.parseErr != nil {
 		return nil, false
@@ -284,8 +306,9 @@ func (zp *ZoneParser) Next() (RR, bool) {
 		if !ok {
 			return 0, false
 		}
-		if zp.defttl == nil || !zp.defttl.isByDirective {
-			zp.defttl = &ttlState{ttl, false}
+		// Only replace the state when the TTL differs.
+		if !zp.defttl.isByDirective && zp.defttl.ttl != ttl {
+			zp.defttl = ttlState{ttl, false}
 		}
 		return ttl, true
 	}
@@ -312,9 +335,7 @@ func (zp *ZoneParser) Next() (RR, bool) {
 		switch st {
 		case zExpectOwnerDir:
 			// We can also expect a directive, like $TTL or $ORIGIN.
-			if zp.defttl != nil {
-				zp.h.TTL = zp.defttl.ttl
-			}
+			zp.h.TTL = zp.defttl.ttl
 
 			zp.h.Class = ClassINET
 
@@ -323,12 +344,14 @@ func (zp *ZoneParser) Next() (RR, bool) {
 
 				st = zExpectOwnerDir
 			case dnslex.Owner:
-				name := dnsutilAbsolute(l.Token, zp.origin)
-				if name == "" {
-					return zp.setParseError("bad owner name", l)
+				// Consecutive RRs often have the same owner name, then h.Name is still what we need.
+				if l.Token != zp.owner || zp.owner == "" {
+					name := dnsutilAbsolute(l.Token, zp.origin)
+					if name == "" {
+						return zp.setParseError("bad owner name", l)
+					}
+					zp.owner, zp.h.Name = l.Token, name
 				}
-
-				zp.h.Name = name
 
 				if !zp.c.Blank() {
 					return zp.setParseError("no blank after owner name", l)
@@ -404,12 +427,15 @@ func (zp *ZoneParser) Next() (RR, bool) {
 
 			st = zExpectRdata
 		case zExpectRdata:
+			if zp.h.Name == "" {
+				// The line started with a blank, and there is no previous RR to take the owner name from.
+				return zp.setParseError("no owner name", l)
+			}
 			var (
 				rr             RR
 				parseAsRFC3597 bool
 			)
-			if newFn, ok := TypeToRR[zp.t]; ok {
-				rr = newFn()
+			if rr = newRR(zp.t); rr != nil {
 				*rr.Header() = zp.h
 
 				// We may be parsing a known RR type using the RFC3597 format. If so, we handle that here in a generic way.
@@ -486,7 +512,7 @@ func (zp *ZoneParser) Next() (RR, bool) {
 
 			// Directives here
 
-			if !zp.IncludeAllowFunc(zp.path, l.Token) {
+			if !zp.IncludeAllowFunc(zp.abs(), l.Token) {
 				return zp.setParseError("$INCLUDE directive not allowed", l)
 			}
 			if zp.includeDepth >= maxIncludeDepth {
@@ -555,7 +581,7 @@ func (zp *ZoneParser) Next() (RR, bool) {
 				return zp.setParseError("expecting $TTL value, not this...", l)
 			}
 
-			zp.defttl = &ttlState{ttl, true}
+			zp.defttl = ttlState{ttl, true}
 
 			st = zExpectOwnerDir
 		case zExpectDirOrigin:
@@ -579,6 +605,7 @@ func (zp *ZoneParser) Next() (RR, bool) {
 			}
 
 			zp.origin = name
+			zp.owner = "" // a relative owner name is now another name
 
 			st = zExpectOwnerDir
 		case zExpectDirGenerate:
@@ -599,10 +626,6 @@ func (zp *ZoneParser) Next() (RR, bool) {
 		case zExpectAny:
 			switch l.Value {
 			case dnslex.Rrtype:
-				if zp.defttl == nil {
-					return zp.setParseError("missing TTL with no previous value", l)
-				}
-
 				zp.t = l.Torc
 
 				st = zExpectRdata
@@ -668,9 +691,12 @@ func (zp *ZoneParser) All() iter.Seq2[RR, error] {
 		for {
 			rr, ok := zp.Next()
 			if !ok {
-				break
+				if err := zp.Err(); err != nil {
+					yield(nil, err)
+				}
+				return
 			}
-			if !yield(rr, zp.Err()) {
+			if !yield(rr, nil) {
 				return
 			}
 		}
@@ -810,7 +836,7 @@ var DefaultIncludeAllowFunc IncludeAllowFunc = defaultIncludeAllowFunc
 
 func defaultIncludeAllowFunc(file, include string) bool {
 	if file == "" {
-		file = os.TempDir()
+		return false
 	}
 	up := ".." + string(os.PathSeparator)
 	rel, err := filepath.Rel(file, include)
