@@ -37,6 +37,11 @@ func setSendBuffer(c net.PacketConn) error {
 	}
 
 	size, err := inspectWriteBuffer(syscallConn)
+	if errors.Is(err, errors.ErrUnsupported) {
+		// This platform can't report the buffer size, so we can't check if increasing it worked.
+		_ = conn.SetWriteBuffer(desiredBufferSize)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("failed to determine send buffer size: %w", err)
 	}

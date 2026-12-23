@@ -9,7 +9,7 @@ import (
 )
 
 // EventSchema is the qlog event schema for HTTP/3
-const EventSchema = "urn:ietf:params:qlog:events:http3-14"
+const EventSchema = "urn:ietf:params:qlog:events:http3-16"
 
 func init() {
 	qlogwriter.RegisterEventSchema(EventSchema)
@@ -178,7 +178,7 @@ func (e StreamTypeSet) Encode(enc *jsontext.Encoder, _ time.Time) error {
 		} else {
 			h.WriteToken(jsontext.String("unknown"))
 		}
-		h.WriteToken(jsontext.String("stream_type_bytes"))
+		h.WriteToken(jsontext.String("stream_type_value"))
 		h.WriteToken(jsontext.Uint(e.StreamTypeBytes))
 	} else {
 		h.WriteToken(jsontext.String(string(e.StreamType)))

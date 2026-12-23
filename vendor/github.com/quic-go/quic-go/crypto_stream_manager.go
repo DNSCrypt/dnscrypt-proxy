@@ -3,6 +3,7 @@ package quic
 import (
 	"fmt"
 
+	"github.com/quic-go/quic-go/internal/ackhandler"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/wire"
 )
@@ -93,24 +94,28 @@ func (m *cryptoStreamManager) HasData(encLevel protocol.EncryptionLevel) bool {
 	}
 }
 
-// PopCryptoFrame returns nil for dropped encryption levels.
-func (m *cryptoStreamManager) PopCryptoFrame(encLevel protocol.EncryptionLevel, maxLen protocol.ByteCount) *wire.CryptoFrame {
+// PopCryptoFrame returns false for dropped encryption levels.
+func (m *cryptoStreamManager) PopCryptoFrame(
+	encLevel protocol.EncryptionLevel,
+	maxLen protocol.ByteCount,
+	v protocol.Version,
+) (ackhandler.Frame, bool) {
 	//nolint:exhaustive // CRYPTO frames cannot be sent in 0-RTT packets.
 	switch encLevel {
 	case protocol.EncryptionInitial:
 		if m.initialStream == nil {
-			return nil
+			return ackhandler.Frame{}, false
 		}
-		return m.initialStream.PopCryptoFrame(maxLen)
+		return m.initialStream.PopCryptoFrame(maxLen, v)
 	case protocol.EncryptionHandshake:
 		if m.handshakeStream == nil {
-			return nil
+			return ackhandler.Frame{}, false
 		}
-		return m.handshakeStream.PopCryptoFrame(maxLen)
+		return m.handshakeStream.PopCryptoFrame(maxLen, v)
 	case protocol.Encryption1RTT:
-		return m.oneRTTStream.PopCryptoFrame(maxLen)
+		return m.oneRTTStream.PopCryptoFrame(maxLen, v)
 	default:
-		return nil
+		return ackhandler.Frame{}, false
 	}
 }
 
