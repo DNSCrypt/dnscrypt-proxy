@@ -57,7 +57,7 @@ func ParseStreamFrame(b []byte, typ FrameType, _ protocol.Version) (*StreamFrame
 	}
 
 	var frame *StreamFrame
-	if dataLen < protocol.MinStreamFrameBufferSize {
+	if dataLen < MinStreamFrameBufferSize {
 		frame = &StreamFrame{}
 		if dataLen > 0 {
 			frame.Data = make([]byte, dataLen)
@@ -168,7 +168,13 @@ func (f *StreamFrame) MaybeSplitOffFrame(maxSize protocol.ByteCount, version pro
 		return nil, true
 	}
 
-	new := GetStreamFrame()
+	// Don't use a pooled buffer for a small remainder, see MinStreamFrameBufferSize.
+	var new *StreamFrame
+	if f.DataLen()-n < MinStreamFrameBufferSize {
+		new = &StreamFrame{}
+	} else {
+		new = GetStreamFrame()
+	}
 	new.StreamID = f.StreamID
 	new.Offset = f.Offset
 	new.Fin = false
@@ -178,8 +184,7 @@ func (f *StreamFrame) MaybeSplitOffFrame(maxSize protocol.ByteCount, version pro
 	new.Data, f.Data = f.Data, new.Data
 	new.fromPool, f.fromPool = f.fromPool, new.fromPool
 
-	f.Data = f.Data[:protocol.ByteCount(len(new.Data))-n]
-	copy(f.Data, new.Data[n:])
+	f.Data = append(f.Data[:0], new.Data[n:]...)
 	new.Data = new.Data[:n]
 	f.Offset += n
 

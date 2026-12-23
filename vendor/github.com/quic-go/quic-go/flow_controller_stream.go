@@ -128,6 +128,11 @@ func (c *streamFlowController) UpdateSendWindow(offset protocol.ByteCount) (upda
 	return false
 }
 
+// SendWindow returns the flow control limit set by the peer.
+func (c *streamFlowController) SendWindow() protocol.ByteCount {
+	return c.sendWindow
+}
+
 // TryAddBytesSent adds n bytes if sufficient stream- and connection-level send credit is available.
 func (c *streamFlowController) TryAddBytesSent(n protocol.ByteCount) bool {
 	if c.bytesSent > c.sendWindow || n > c.sendWindow-c.bytesSent {

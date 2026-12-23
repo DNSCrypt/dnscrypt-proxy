@@ -44,6 +44,8 @@ const (
 	activeConnectionIDLimitParameterID         transportParameterID = 0xe
 	initialSourceConnectionIDParameterID       transportParameterID = 0xf
 	retrySourceConnectionIDParameterID         transportParameterID = 0x10
+	// RFC 9368
+	versionInformationParameterID transportParameterID = 0x11
 	// RFC 9221
 	maxDatagramFrameSizeParameterID transportParameterID = 0x20
 	// https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/09/
@@ -61,6 +63,12 @@ type PreferredAddress struct {
 	IPv4, IPv6          netip.AddrPort
 	ConnectionID        protocol.ConnectionID
 	StatelessResetToken protocol.StatelessResetToken
+}
+
+// VersionInformation is the value of the version_information transport parameter (RFC 9368).
+type VersionInformation struct {
+	ChosenVersion     protocol.Version
+	AvailableVersions []protocol.Version
 }
 
 // TransportParameters are parameters sent to the peer during the handshake
@@ -94,6 +102,7 @@ type TransportParameters struct {
 	MaxDatagramFrameSize protocol.ByteCount // RFC 9221
 	EnableResetStreamAt  bool               // https://datatracker.ietf.org/doc/draft-ietf-quic-reliable-stream-reset/09/
 	MinAckDelay          *time.Duration
+	VersionInformation   VersionInformation // RFC 9368, ChosenVersion is 0 if not sent
 }
 
 // Unmarshal the transport parameters
@@ -208,6 +217,11 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 			}
 			p.RetrySourceConnectionID = protocol.ParseConnectionID(b[:paramLen])
 			b = b[paramLen:]
+		case versionInformationParameterID:
+			if err := p.readVersionInformation(b[:paramLen], sentBy); err != nil {
+				return err
+			}
+			b = b[paramLen:]
 		case resetStreamAtParameterID, legacyResetStreamAtParameterID:
 			if paramLen != 0 {
 				return fmt.Errorf("wrong length for reset_stream_at: %d (expected empty)", paramLen)
@@ -232,7 +246,7 @@ func (p *TransportParameters) unmarshal(b []byte, sentBy protocol.Perspective, f
 			return errors.New("missing original_destination_connection_id")
 		}
 		if p.MaxUDPPayloadSize == 0 {
-			p.MaxUDPPayloadSize = protocol.MaxByteCount
+			p.MaxUDPPayloadSize = 65527 // RFC 9000, Section 18.2
 		}
 		if !readInitialSourceConnectionID {
 			return errors.New("missing initial_source_connection_id")
@@ -289,6 +303,33 @@ func (p *TransportParameters) readPreferredAddress(b []byte, expectedLen int) er
 	return nil
 }
 
+func (p *TransportParameters) readVersionInformation(b []byte, sentBy protocol.Perspective) error {
+	if len(b) < 4 || len(b)%4 != 0 {
+		return fmt.Errorf("invalid length for version_information: %d", len(b))
+	}
+	vi := VersionInformation{ChosenVersion: protocol.Version(binary.BigEndian.Uint32(b))}
+	if vi.ChosenVersion == 0 {
+		return errors.New("version_information: chosen version is 0")
+	}
+	vi.AvailableVersions = make([]protocol.Version, 0, len(b)/4-1)
+	var hasChosen bool
+	for i := 4; i < len(b); i += 4 {
+		v := protocol.Version(binary.BigEndian.Uint32(b[i:]))
+		if v == 0 {
+			return errors.New("version_information: available version is 0")
+		}
+		if v == vi.ChosenVersion {
+			hasChosen = true
+		}
+		vi.AvailableVersions = append(vi.AvailableVersions, v)
+	}
+	if sentBy == protocol.PerspectiveClient && !hasChosen {
+		return fmt.Errorf("version_information: chosen version %s not in available versions", vi.ChosenVersion)
+	}
+	p.VersionInformation = vi
+	return nil
+}
+
 func (p *TransportParameters) readNumericTransportParameter(b []byte, paramID transportParameterID, expectedLen int) error {
 	val, l, err := quicvarint.Parse(b)
 	if err != nil {
@@ -318,7 +359,8 @@ func (p *TransportParameters) readNumericTransportParameter(b []byte, paramID tr
 			return fmt.Errorf("initial_max_streams_uni too large: %d (maximum %d)", p.MaxUniStreamNum, protocol.MaxStreamCount)
 		}
 	case maxIdleTimeoutParameterID:
-		p.MaxIdleTimeout = max(protocol.MinRemoteIdleTimeout, time.Duration(val)*time.Millisecond)
+		// Limit the value before converting to a time.Duration to avoid overflow.
+		p.MaxIdleTimeout = time.Duration(min(val, uint64(math.MaxInt64/time.Millisecond))) * time.Millisecond
 	case maxUDPPayloadSizeParameterID:
 		if val < 1200 {
 			return fmt.Errorf("invalid value for max_udp_payload_size: %d (minimum 1200)", val)
@@ -463,6 +505,14 @@ func (p *TransportParameters) Marshal(pers protocol.Perspective) []byte {
 	if p.MinAckDelay != nil {
 		b = p.marshalVarintParam(b, minAckDelayParameterID, uint64(*p.MinAckDelay/time.Microsecond))
 	}
+	if p.VersionInformation.ChosenVersion != 0 {
+		b = quicvarint.Append(b, uint64(versionInformationParameterID))
+		b = quicvarint.Append(b, 4*uint64(1+len(p.VersionInformation.AvailableVersions)))
+		b = binary.BigEndian.AppendUint32(b, uint32(p.VersionInformation.ChosenVersion))
+		for _, v := range p.VersionInformation.AvailableVersions {
+			b = binary.BigEndian.AppendUint32(b, uint32(v))
+		}
+	}
 
 	if pers == protocol.PerspectiveClient && len(AdditionalTransportParametersClient) > 0 {
 		for k, v := range AdditionalTransportParametersClient {
@@ -593,6 +643,10 @@ func (p *TransportParameters) String() string {
 	if p.MinAckDelay != nil {
 		logString += ", MinAckDelay: %s"
 		logParams = append(logParams, *p.MinAckDelay)
+	}
+	if p.VersionInformation.ChosenVersion != 0 {
+		logString += ", ChosenVersion: %s, AvailableVersions: %s"
+		logParams = append(logParams, p.VersionInformation.ChosenVersion, p.VersionInformation.AvailableVersions)
 	}
 	logString += "}"
 	return fmt.Sprintf(logString, logParams...)

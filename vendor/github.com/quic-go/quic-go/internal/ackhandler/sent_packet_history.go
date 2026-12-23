@@ -62,7 +62,7 @@ func (h *sentPacketHistory) SentPacket(pn protocol.PacketNumber, p *packet) {
 
 func (h *sentPacketHistory) SentPathProbePacket(pn protocol.PacketNumber, p *packet) {
 	h.checkPacketNumberUse(pn)
-	h.packets = append(h.packets, &packet{EncryptionLevel: p.EncryptionLevel, isPathProbePacket: true})
+	h.packets = append(h.packets, &packet{EncryptionLevel: p.EncryptionLevel, IsPathProbePacket: true})
 	h.pathProbePackets = append(h.pathProbePackets, packetWithPacketNumber{PacketNumber: pn, packet: p})
 }
 
@@ -146,16 +146,7 @@ func (h *sentPacketHistory) Remove(pn protocol.PacketNumber) error {
 		}
 	}
 	h.packets[idx] = nil
-	// clean up all skipped packets directly before this packet number
-	var hasPacketBefore bool
-	for idx > 0 {
-		idx--
-		if h.packets[idx] != nil {
-			hasPacketBefore = true
-			break
-		}
-	}
-	if !hasPacketBefore {
+	if idx == 0 {
 		h.cleanupStart()
 	}
 	if len(h.packets) > 0 && h.packets[0] == nil {

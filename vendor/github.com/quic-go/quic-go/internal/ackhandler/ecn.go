@@ -42,7 +42,7 @@ const numECNTestingPackets = 10
 type ecnHandler interface {
 	SentPacket(monotime.Time, protocol.PacketNumber, protocol.ECN)
 	Mode() protocol.ECN
-	HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ect1, ecnce int64) (congested bool)
+	HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ect1, ecnce int64) (newECNCE int64)
 	LostPacket(protocol.PacketNumber)
 	MigratedPath(oldPathDrainTime monotime.Time)
 }
@@ -54,6 +54,8 @@ type ecnHandler interface {
 // all 1-RTT packets must be sent with the marking returned by Mode.
 // The validation logic implemented here strictly follows the algorithm described in RFC 9000 section 13.4.2 and A.4.
 type ecnTracker struct {
+	ect protocol.ECN // the ECT codepoint used for sending
+
 	state                          ecnState
 	numSentTesting, numLostTesting uint8
 
@@ -78,8 +80,9 @@ type ecnTracker struct {
 
 var _ ecnHandler = &ecnTracker{}
 
-func newECNTracker(logger utils.Logger, qlogger qlogwriter.Recorder) *ecnTracker {
+func newECNTracker(ect protocol.ECN, logger utils.Logger, qlogger qlogwriter.Recorder) *ecnTracker {
 	return &ecnTracker{
+		ect:                ect,
 		firstTestingPacket: protocol.InvalidPacketNumber,
 		lastTestingPacket:  protocol.InvalidPacketNumber,
 		firstCapablePacket: protocol.InvalidPacketNumber,
@@ -148,7 +151,7 @@ func (e *ecnTracker) Mode() protocol.ECN {
 		e.testingStartECNCE = e.numAckedECNCE
 		return e.Mode()
 	case ecnStateTesting, ecnStateCapable:
-		return protocol.ECT0
+		return e.ect
 	case ecnStateUnknown, ecnStateFailed:
 		return protocol.ECNNon
 	default:
@@ -187,9 +190,10 @@ func (e *ecnTracker) LostPacket(pn protocol.PacketNumber) {
 // It must only be called for ACK frames that increase the largest acknowledged packet number,
 // see section 13.4.2.1 of RFC 9000.
 // The packets must be sorted by packet number.
-func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ect1, ecnce int64) (congested bool) {
+// It returns the increase of the CE count, once the path is ECN-capable.
+func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ect1, ecnce int64) int64 {
 	if e.state == ecnStateFailed {
-		return false
+		return 0
 	}
 
 	// ECN validation can fail if the received total count for either ECT(0) or ECT(1) exceeds
@@ -203,12 +207,16 @@ func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ec
 			})
 		}
 		e.state = ecnStateFailed
-		return false
+		return 0
 	}
 
 	// Count ECT0 and ECT1 marks that we used when sending the packets that are now being acknowledged.
 	var ackedECT0, ackedECT1 int64
 	for _, p := range packets {
+		// path probes are sent without ECN marking
+		if p.IsPathProbePacket {
+			continue
+		}
 		//nolint:exhaustive // We only ever send ECT(0) and ECT(1).
 		switch e.ecnMarking(p.PacketNumber) {
 		case protocol.ECT0:
@@ -232,7 +240,7 @@ func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ec
 			})
 		}
 		e.state = ecnStateFailed
-		return false
+		return 0
 	}
 
 	// Determine the increase in ECT0, ECT1 and ECNCE marks
@@ -252,7 +260,7 @@ func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ec
 			})
 		}
 		e.state = ecnStateFailed
-		return false
+		return 0
 	}
 
 	// ECN validation also fails if the sum of the increase in ECT(0) and ECN-CE counts is less than the number
@@ -267,7 +275,7 @@ func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ec
 			})
 		}
 		e.state = ecnStateFailed
-		return false
+		return 0
 	}
 	// Similarly, ECN validation fails if the sum of the increases to ECT(1) and ECN-CE counts is less than
 	// the number of newly acknowledged packets sent with an ECT(1) marking.
@@ -280,7 +288,7 @@ func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ec
 			})
 		}
 		e.state = ecnStateFailed
-		return false
+		return 0
 	}
 
 	// update our counters
@@ -301,7 +309,7 @@ func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ec
 	if e.state == ecnStateUnknown {
 		e.failIfMangled()
 		if e.state == ecnStateFailed {
-			return false
+			return 0
 		}
 	}
 	if e.state == ecnStateTesting || e.state == ecnStateUnknown {
@@ -326,7 +334,10 @@ func (e *ecnTracker) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ec
 
 	// Don't trust CE marks before having confirmed ECN capability of the path.
 	// Otherwise, mangling would be misinterpreted as actual congestion.
-	return e.state == ecnStateCapable && newECNCE > 0
+	if e.state != ecnStateCapable {
+		return 0
+	}
+	return newECNCE
 }
 
 // failIfMangled fails ECN validation if all testing packets are lost or CE-marked.
@@ -362,14 +373,14 @@ func (e *ecnTracker) ecnMarking(pn protocol.PacketNumber) protocol.ECN {
 		return protocol.ECNNon
 	}
 	if pn <= e.lastTestingPacket || e.lastTestingPacket == protocol.InvalidPacketNumber {
-		return protocol.ECT0
+		return e.ect
 	}
 	if pn < e.firstCapablePacket || e.firstCapablePacket == protocol.InvalidPacketNumber {
 		return protocol.ECNNon
 	}
 	// We don't need to deal with the case when ECN validation fails,
 	// since we're ignoring any ECN counts reported in ACK frames in that case.
-	return protocol.ECT0
+	return e.ect
 }
 
 func (e *ecnTracker) isTestingPacket(pn protocol.PacketNumber) bool {

@@ -13,7 +13,7 @@ import (
 )
 
 // EventSchema is the qlog event schema for QUIC
-const EventSchema = "urn:ietf:params:qlog:events:quic-14"
+const EventSchema = "urn:ietf:params:qlog:events:quic-16"
 
 func init() {
 	qlogwriter.RegisterEventSchema(EventSchema)

@@ -78,9 +78,16 @@ func (c *Conn) logLongHeaderPacket(p *longHeaderPacket, ecn protocol.ECN, datagr
 		if p.ack != nil {
 			numFrames++
 		}
+		if p.PaddingLength > 0 {
+			numFrames++
+		}
 		frames := make([]qlog.Frame, 0, numFrames)
 		if p.ack != nil {
 			frames = append(frames, toQlogFrame(p.ack))
+		}
+		// PADDING is serialized right after the ACK frame
+		if p.PaddingLength > 0 {
+			frames = append(frames, qlog.Frame{Frame: &qlog.PaddingFrame{Length: int64(p.PaddingLength)}})
 		}
 		for _, f := range p.frames {
 			frames = append(frames, toQlogFrame(f.Frame))
@@ -99,7 +106,7 @@ func (c *Conn) logLongHeaderPacket(p *longHeaderPacket, ecn protocol.ECN, datagr
 			},
 			Raw: qlog.RawInfo{
 				Length:        int(p.length),
-				PayloadLength: int(p.header.Length),
+				PayloadLength: int(p.payloadLen),
 			},
 			DatagramPayloadChecksum: datagramPayloadChecksum,
 			Frames:                  frames,
@@ -136,9 +143,16 @@ func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPack
 		if p.Ack != nil {
 			numFrames++
 		}
+		if p.PaddingLength > 0 {
+			numFrames++
+		}
 		fs := make([]qlog.Frame, 0, numFrames)
 		if p.Ack != nil {
 			fs = append(fs, toQlogFrame(p.Ack))
+		}
+		// PADDING is serialized right after the ACK frame
+		if p.PaddingLength > 0 {
+			fs = append(fs, qlog.Frame{Frame: &qlog.PaddingFrame{Length: int64(p.PaddingLength)}})
 		}
 		for _, f := range p.Frames {
 			fs = append(fs, toQlogFrame(f.Frame))
@@ -156,7 +170,7 @@ func (c *Conn) logShortHeaderPacketWithDatagramPayloadChecksum(p shortHeaderPack
 			},
 			Raw: qlog.RawInfo{
 				Length:        int(size),
-				PayloadLength: int(size - wire.ShortHeaderLen(p.DestConnID, p.PacketNumberLen)),
+				PayloadLength: int(p.PayloadLength),
 			},
 			DatagramPayloadChecksum: datagramPayloadChecksum,
 			Frames:                  fs,
@@ -233,6 +247,12 @@ func (c *Conn) qlogTransportParameters(tp *wire.TransportParameters, sentBy prot
 			IPv6:                tp.PreferredAddress.IPv6,
 			ConnectionID:        tp.PreferredAddress.ConnectionID,
 			StatelessResetToken: tp.PreferredAddress.StatelessResetToken,
+		}
+	}
+	if tp.VersionInformation.ChosenVersion != 0 {
+		ev.VersionInformation = &qlog.VersionInformationParameter{
+			ChosenVersion:     tp.VersionInformation.ChosenVersion,
+			AvailableVersions: tp.VersionInformation.AvailableVersions,
 		}
 	}
 	c.qlogger.RecordEvent(ev)

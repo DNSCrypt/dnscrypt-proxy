@@ -38,7 +38,11 @@ Detailed documentation can be found on [quic-go.net](https://quic-go.net/docs/).
 
 ## FIPS 140-3
 
-Starting with v0.60, quic-go supports use in FIPS 140-3 environments when built with Go 1.26 or newer, using Go standard library cryptography for the QUIC code paths relevant in FIPS mode; see [FIPS140.md](FIPS140.md) for details.
+Starting with v0.60, quic-go supports use in FIPS 140-3 environments, using Go standard library cryptography for the QUIC code paths relevant in FIPS mode; see [FIPS140.md](FIPS140.md) for details.
+
+## Viewing qlog Files
+
+quic-go writes qlog files in the format of the current qlog drafts ([draft-ietf-quic-qlog-main-schema](https://datatracker.ietf.org/doc/draft-ietf-quic-qlog-main-schema/), [draft-ietf-quic-qlog-quic-events](https://datatracker.ietf.org/doc/draft-ietf-quic-qlog-quic-events/) and [draft-ietf-quic-qlog-h3-events](https://datatracker.ietf.org/doc/draft-ietf-quic-qlog-h3-events/)). The original [qvis](https://github.com/quiclog/qvis) is unmaintained and only reads an outdated qlog format, so it can't open these files. Use [qvis-react](https://github.com/mjoras/qvis-react) instead: a React rewrite of qvis by [Matt Joras](https://github.com/mjoras) that reads the current drafts. A hosted version is available at [qvis-react.vercel.app](https://qvis-react.vercel.app).
 
 ## Projects using quic-go
 
@@ -49,7 +53,7 @@ Starting with v0.60, quic-go supports use in FIPS 140-3 environments when built 
 | [caddy](https://github.com/caddyserver/caddy/)            | Fast, multi-platform web server with automatic HTTPS                                                                                                              | ![GitHub Repo stars](https://img.shields.io/github/stars/caddyserver/caddy?style=flat-square)       |
 | [cloudflared](https://github.com/cloudflare/cloudflared)  | A tunneling daemon that proxies traffic from the Cloudflare network to your origins                                                                               | ![GitHub Repo stars](https://img.shields.io/github/stars/cloudflare/cloudflared?style=flat-square)  |
 | [frp](https://github.com/fatedier/frp)                    | A fast reverse proxy to help you expose a local server behind a NAT or firewall to the internet                                                                   | ![GitHub Repo stars](https://img.shields.io/github/stars/fatedier/frp?style=flat-square)            |
-| [go-libp2p](https://github.com/libp2p/go-libp2p)          | libp2p implementation in Go, powering [Kubo](https://github.com/ipfs/kubo) (IPFS) and [Lotus](https://github.com/filecoin-project/lotus) (Filecoin), among others | ![GitHub Repo stars](https://img.shields.io/github/stars/libp2p/go-libp2p?style=flat-square)     |
+| [go-libp2p](https://github.com/libp2p/go-libp2p)          | libp2p implementation in Go, powering [Kubo](https://github.com/ipfs/kubo) (IPFS), [Lotus](https://github.com/filecoin-project/lotus) (Filecoin) and [Prysm](https://github.com/OffchainLabs/prysm) (Ethereum), among others | ![GitHub Repo stars](https://img.shields.io/github/stars/libp2p/go-libp2p?style=flat-square)     |
 | [gost](https://github.com/go-gost/gost)                   | A simple security tunnel written in Go                                                                                                                        | ![GitHub Repo stars](https://img.shields.io/github/stars/go-gost/gost?style=flat-square)            |
 | [Hysteria](https://github.com/apernet/hysteria)           | A powerful, lightning fast and censorship resistant proxy                                                                                                         | ![GitHub Repo stars](https://img.shields.io/github/stars/apernet/hysteria?style=flat-square)        |
 | [Mercure](https://github.com/dunglas/mercure)             | An open, easy, fast, reliable and battery-efficient solution for real-time communications                                                                         | ![GitHub Repo stars](https://img.shields.io/github/stars/dunglas/mercure?style=flat-square)         |
@@ -70,7 +74,16 @@ quic-go always aims to support the latest two Go releases.
 
 ## Contributing
 
-We are always happy to welcome new contributors! We have a number of self-contained issues that are suitable for first-time contributors, they are tagged with [help wanted](https://github.com/quic-go/quic-go/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). If you have any questions, please feel free to reach out by opening an issue or leaving a comment.
+We only accept pull requests for:
+
+* **Trivial bug fixes:** a small fix for a single bug, with a test.
+* **Changes a maintainer asked for:** on an issue, before you started working on it.
+
+Reviewing a change often takes more time than writing it. For everything else, including new features, API changes, performance improvements, refactors and bug fixes that aren't trivial, please open an [issue](https://github.com/quic-go/quic-go/issues/new) instead. Tell us how you use quic-go and what problem you're trying to solve. If we decide to address it, we'll most likely implement it ourselves.
+
+Pull requests that don't fall into one of these categories will be closed without review. All contributions must follow our [AI usage policy](AI-POLICY.md).
+
+The best way to support the ongoing maintenance of quic-go is [sponsoring the project](https://github.com/sponsors/marten-seemann).
 
 ## Supported by
 
