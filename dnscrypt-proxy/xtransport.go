@@ -150,8 +150,11 @@ func (xTransport *XTransport) loadAltSupport(host string) (port uint16, found bo
 // used for Alt-Svc: clear and for hosts that turned out not to support HTTP/3.
 func (xTransport *XTransport) saveAltSupport(host string, port uint16) {
 	xTransport.altSupport.Lock()
+	defer xTransport.altSupport.Unlock()
+	if time.Now().Before(xTransport.altSupport.cache[host].negativeUntil) {
+		return
+	}
 	xTransport.altSupport.cache[host] = AltSupportEntry{port: port}
-	xTransport.altSupport.Unlock()
 }
 
 // saveAltSupportNegative suppresses HTTP/3 for a host for the given duration,
