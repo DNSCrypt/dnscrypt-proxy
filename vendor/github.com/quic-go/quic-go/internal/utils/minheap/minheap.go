@@ -1,6 +1,9 @@
 package minheap
 
-import "cmp"
+import (
+	"cmp"
+	"slices"
+)
 
 type entry[K, V any] struct {
 	key   K
@@ -41,6 +44,15 @@ func (h *Heap[K, V]) Pop() (K, V) {
 	}
 	*h = values
 	return v.key, v.value
+}
+
+// DeleteFunc removes all elements for which del returns true.
+func (h *Heap[K, V]) DeleteFunc(del func(K, V) bool) {
+	values := slices.DeleteFunc(*h, func(e entry[K, V]) bool { return del(e.key, e.value) })
+	for i := len(values)/2 - 1; i >= 0; i-- {
+		values.down(i)
+	}
+	*h = values
 }
 
 // Clear removes all elements from the heap.

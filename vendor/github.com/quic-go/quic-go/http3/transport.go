@@ -492,6 +492,9 @@ func (t *Transport) NewRawClientConn(conn *quic.Conn) *RawClientConn {
 // Close closes the QUIC connections that this Transport has used.
 // A Transport cannot be used after it has been closed.
 func (t *Transport) Close() error {
+	// wait for a concurrent init, and prevent it from running later
+	t.initOnce.Do(func() { t.initErr = ErrTransportClosed })
+
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	for _, cl := range t.clients {

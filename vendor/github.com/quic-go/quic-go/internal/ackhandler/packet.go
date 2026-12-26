@@ -23,12 +23,12 @@ type packet struct {
 
 	IsPathMTUProbePacket bool // We don't report the loss of Path MTU probe packets to the congestion controller.
 
-	includedInBytesInFlight bool
-	isPathProbePacket       bool
+	IncludedInBytesInFlight bool
+	IsPathProbePacket       bool
 }
 
 func (p *packet) Outstanding() bool {
-	return !p.IsPathMTUProbePacket && !p.isPathProbePacket && p.IsAckEliciting()
+	return !p.IsPathMTUProbePacket && !p.IsPathProbePacket && p.IsAckEliciting()
 }
 
 func (p *packet) IsAckEliciting() bool {
@@ -46,8 +46,8 @@ func getPacket() *packet {
 	p.EncryptionLevel = protocol.EncryptionLevel(0)
 	p.SendTime = 0
 	p.IsPathMTUProbePacket = false
-	p.includedInBytesInFlight = false
-	p.isPathProbePacket = false
+	p.IncludedInBytesInFlight = false
+	p.IsPathProbePacket = false
 	return p
 }
 

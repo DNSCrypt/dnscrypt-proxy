@@ -35,6 +35,11 @@ func setReceiveBuffer(c net.PacketConn) error {
 	}
 
 	size, err := inspectReadBuffer(syscallConn)
+	if errors.Is(err, errors.ErrUnsupported) {
+		// This platform can't report the buffer size, so we can't check if increasing it worked.
+		_ = conn.SetReadBuffer(desiredBufferSize)
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("failed to determine receive buffer size: %w", err)
 	}

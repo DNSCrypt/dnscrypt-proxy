@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/quic-go/quic-go/internal/congestion"
 	"github.com/quic-go/quic-go/internal/handshake"
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/qlogwriter"
@@ -24,6 +25,18 @@ const (
 	Version1 = protocol.Version1
 	// Version2 is RFC 9369
 	Version2 = protocol.Version2
+)
+
+// CongestionControlAlgorithm is a congestion control algorithm.
+type CongestionControlAlgorithm = congestion.Algorithm
+
+const (
+	// CongestionControlNewReno is NewReno (RFC 9002).
+	CongestionControlNewReno = congestion.AlgorithmNewReno
+	// CongestionControlPrague is Prague (draft-briscoe-iccrg-prague-congestion-control).
+	// Prague requires ECN: NewReno is used if the connection's net.PacketConn doesn't support ECN.
+	// Prague support is experimental, and might change or be removed in future versions.
+	CongestionControlPrague = congestion.AlgorithmPrague
 )
 
 // SupportedVersions returns the support versions, sorted in descending order of preference.
@@ -193,6 +206,9 @@ type Config struct {
 	// Enable QUIC Stream Resets with Partial Delivery.
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
+	// CongestionControl is the congestion control algorithm used for sending.
+	// The default is NewReno.
+	CongestionControl CongestionControlAlgorithm
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
 }
@@ -231,6 +247,4 @@ type ConnectionState struct {
 	Used0RTT bool
 	// Version is the QUIC version of the QUIC connection.
 	Version Version
-	// GSO says if generic segmentation offload is used.
-	GSO bool
 }

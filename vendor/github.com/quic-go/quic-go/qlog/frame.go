@@ -76,6 +76,11 @@ type DatagramFrame struct {
 	Length int64
 }
 
+// A PaddingFrame represents a run of consecutive PADDING frames.
+type PaddingFrame struct {
+	Length int64 // number of PADDING frames
+}
+
 func (fs frames) encode(enc *jsontext.Encoder) error {
 	h := encoderHelper{enc: enc}
 	h.WriteToken(jsontext.BeginArray)
@@ -90,6 +95,8 @@ func (fs frames) encode(enc *jsontext.Encoder) error {
 
 func (f Frame) Encode(enc *jsontext.Encoder) error {
 	switch frame := f.Frame.(type) {
+	case *PaddingFrame:
+		return encodePaddingFrame(enc, frame)
 	case *PingFrame:
 		return encodePingFrame(enc, frame)
 	case *AckFrame:
@@ -137,6 +144,19 @@ func (f Frame) Encode(enc *jsontext.Encoder) error {
 	default:
 		panic("unknown frame type")
 	}
+}
+
+func encodePaddingFrame(enc *jsontext.Encoder, f *PaddingFrame) error {
+	h := encoderHelper{enc: enc}
+	h.WriteToken(jsontext.BeginObject)
+	h.WriteToken(jsontext.String("frame_type"))
+	h.WriteToken(jsontext.String("padding"))
+	h.WriteToken(jsontext.String("raw"))
+	if err := (RawInfo{Length: int(f.Length), PayloadLength: OmitLength}).encode(enc); err != nil {
+		return err
+	}
+	h.WriteToken(jsontext.EndObject)
+	return h.err
 }
 
 func encodePingFrame(enc *jsontext.Encoder, _ *PingFrame) error {
@@ -244,8 +264,10 @@ func encodeCryptoFrame(enc *jsontext.Encoder, f *CryptoFrame) error {
 	h.WriteToken(jsontext.String("crypto"))
 	h.WriteToken(jsontext.String("offset"))
 	h.WriteToken(jsontext.Int(f.Offset))
-	h.WriteToken(jsontext.String("length"))
-	h.WriteToken(jsontext.Int(f.Length))
+	h.WriteToken(jsontext.String("raw"))
+	if err := (RawInfo{Length: OmitLength, PayloadLength: int(f.Length)}).encode(enc); err != nil {
+		return err
+	}
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }
@@ -272,11 +294,13 @@ func encodeStreamFrame(enc *jsontext.Encoder, f *StreamFrame) error {
 	h.WriteToken(jsontext.Int(int64(f.StreamID)))
 	h.WriteToken(jsontext.String("offset"))
 	h.WriteToken(jsontext.Int(f.Offset))
-	h.WriteToken(jsontext.String("length"))
-	h.WriteToken(jsontext.Int(f.Length))
 	if f.Fin {
 		h.WriteToken(jsontext.String("fin"))
 		h.WriteToken(jsontext.True)
+	}
+	h.WriteToken(jsontext.String("raw"))
+	if err := (RawInfo{Length: OmitLength, PayloadLength: int(f.Length)}).encode(enc); err != nil {
+		return err
 	}
 	h.WriteToken(jsontext.EndObject)
 	return h.err
@@ -436,12 +460,13 @@ func encodeConnectionCloseFrame(enc *jsontext.Encoder, f *ConnectionCloseFrame) 
 		h.WriteToken(jsontext.String("reason_bytes"))
 		h.WriteToken(jsontext.String(hex.EncodeToString([]byte(f.ReasonPhrase))))
 	}
-	// A frame type of 0 means that the frame type is unknown.
-	if !f.IsApplicationError && f.FrameType != 0 {
+	if !f.IsApplicationError {
 		h.WriteToken(jsontext.String("trigger_frame_type"))
-		if name := frameTypeName(wire.FrameType(f.FrameType)); name != "" {
+		if name := triggerFrameTypeName(wire.FrameType(f.FrameType)); name != "" {
 			h.WriteToken(jsontext.String(name))
 		} else {
+			h.WriteToken(jsontext.String("unknown"))
+			h.WriteToken(jsontext.String("trigger_frame_type_value"))
 			h.WriteToken(jsontext.Uint(f.FrameType))
 		}
 	}
@@ -449,11 +474,15 @@ func encodeConnectionCloseFrame(enc *jsontext.Encoder, f *ConnectionCloseFrame) 
 	return h.err
 }
 
-func frameTypeName(t wire.FrameType) string {
+func triggerFrameTypeName(t wire.FrameType) string {
 	if t.IsStreamFrameType() {
 		return "stream"
 	}
 	switch t {
+	case 0:
+		// In CONNECTION_CLOSE, 0 means the triggering frame type is unknown
+		// (RFC 9000, Section 19.19). Don't log it as PADDING.
+		return ""
 	case wire.FrameTypePing:
 		return "ping"
 	case wire.FrameTypeAck, wire.FrameTypeAckECN:
@@ -517,8 +546,10 @@ func encodeDatagramFrame(enc *jsontext.Encoder, f *DatagramFrame) error {
 	h.WriteToken(jsontext.BeginObject)
 	h.WriteToken(jsontext.String("frame_type"))
 	h.WriteToken(jsontext.String("datagram"))
-	h.WriteToken(jsontext.String("length"))
-	h.WriteToken(jsontext.Int(f.Length))
+	h.WriteToken(jsontext.String("raw"))
+	if err := (RawInfo{Length: OmitLength, PayloadLength: int(f.Length)}).encode(enc); err != nil {
+		return err
+	}
 	h.WriteToken(jsontext.EndObject)
 	return h.err
 }

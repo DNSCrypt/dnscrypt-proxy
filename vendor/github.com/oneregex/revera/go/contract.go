@@ -72,6 +72,8 @@ const (
 	ptreeBytes = 48
 	// kidBytes is one child-list entry of 4 bytes, with doubling folded in.
 	kidBytes = 8
+	// repFrameBytes is one unfinished repetition of 72 bytes, times 7 for the old copies that a growing list leaves behind.
+	repFrameBytes = 504
 	// mapEntryBytes is one memo record: a 16-byte key, a 12-byte value, and a mark.
 	// It assumes a 3/4 load and folds in the rehash transient.
 	mapEntryBytes = 128
@@ -285,9 +287,11 @@ func onePassWalk(re *Regexp, lc *lookupCosts, ni int32, repeated bool) (int64, i
 // solverContract bounds the phase B memoized parse search.
 func solverContract(re *Regexp, length int64, atom int64) BackendContract {
 	var b BackendContract
-	depth := solverDepth(re.nodes, re.root, length)
+	length = max(length, 1) // an empty subject costs about as much as one character
+	depth := solverDepth(re.nodes, re.root)
+	// Past the limit, the search can still count up to two steps per node while it returns.
 	structural := min(solverSteps(re.nodes, re.root, length),
-		cAdd(capWorkLimit, depth))
+		capWorkLimit+2*int64(len(re.nodes)))
 	tree := treeNodes(re.nodes, re.root, length)
 
 	// One counted step can test one atom, compare two candidate trees, and touch the counter vectors.
@@ -305,6 +309,7 @@ func solverContract(re *Regexp, length int64, atom int64) BackendContract {
 		cMul(kidBytes, cAdd(solverFanout(re.nodes, re.root, length), 1)))
 	heap := cAdd(cMul(structural, perAlloc),
 		cMul(16, int64(re.minSlots)))
+	heap = cAdd(heap, cMul(repFrameBytes, solverPending(re.nodes, re.root, length)))
 	heap = cAdd(heap, 4096)
 	heap = cAdd(heap, captureHeap(re, length))
 
@@ -567,24 +572,33 @@ func repInstances(nodes []node, ni int32, length int64) int64 {
 }
 
 // solverDepth bounds the recursion of the parse search.
-// A repetition chains one frame per instance, and a concatenation chains one frame per child.
+// A repetition takes two frames, and a concatenation chains one frame per child.
 // Sibling calls unwind before the next one starts, so the bounds add along one root path only.
-func solverDepth(nodes []node, ni int32, length int64) int64 {
-	switch nodes[ni].op {
-	case opGroup, opAlt, opConcat:
-		deepest := int64(0)
-		for i := 0; i < len(nodes[ni].ch); i++ {
-			deepest = max(deepest, solverDepth(nodes, nodes[ni].ch[i], length))
-		}
-		if nodes[ni].op == opConcat {
-			return cAdd(deepest, int64(len(nodes[ni].ch))+1)
-		}
-		return deepest + 1
-	case opRepeat:
-		return cAdd(repInstances(nodes, ni, length)+1,
-			solverDepth(nodes, nodes[ni].ch[0], length))
+func solverDepth(nodes []node, ni int32) int64 {
+	deepest := int64(0)
+	for i := 0; i < len(nodes[ni].ch); i++ {
+		deepest = max(deepest, solverDepth(nodes, nodes[ni].ch[i]))
 	}
-	return 1
+	switch nodes[ni].op {
+	case opConcat:
+		return deepest + int64(len(nodes[ni].ch)) + 1
+	case opRepeat:
+		return deepest + 2
+	}
+	return deepest + 1
+}
+
+// solverPending bounds the number of unfinished repetitions.
+// Siblings run one after the other, so only the deepest path counts.
+func solverPending(nodes []node, ni int32, length int64) int64 {
+	pending := int64(0)
+	for i := 0; i < len(nodes[ni].ch); i++ {
+		pending = max(pending, solverPending(nodes, nodes[ni].ch[i], length))
+	}
+	if nodes[ni].op == opRepeat {
+		return cAdd(pending, repInstances(nodes, ni, length)+1)
+	}
+	return pending
 }
 
 // treeNodes bounds the node count of one parse tree over a span of at most length characters.

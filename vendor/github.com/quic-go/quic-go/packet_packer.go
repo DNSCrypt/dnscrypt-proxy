@@ -54,7 +54,9 @@ type longHeaderPacket struct {
 	frames       []ackhandler.Frame
 	streamFrames []ackhandler.StreamFrame // only used for 0-RTT packets
 
-	length protocol.ByteCount
+	length        protocol.ByteCount
+	payloadLen    protocol.ByteCount // excluding the packet number and the AEAD tag
+	PaddingLength protocol.ByteCount
 }
 
 type shortHeaderPacket struct {
@@ -70,6 +72,8 @@ type shortHeaderPacket struct {
 	DestConnID      protocol.ConnectionID
 	PacketNumberLen protocol.PacketNumberLen
 	KeyPhase        protocol.KeyPhaseBit
+	PayloadLength   protocol.ByteCount // excluding the AEAD tag
+	PaddingLength   protocol.ByteCount
 }
 
 func (p *shortHeaderPacket) IsAckEliciting() bool { return ackhandler.HasAckElicitingFrames(p.Frames) }
@@ -136,12 +140,11 @@ type packetPacker struct {
 
 	maxDatagramFrameSize protocol.ByteCount // the peer's max_datagram_frame_size
 
-	pnManager           packetNumberManager
-	framer              frameSource
-	acks                ackFrameSource
-	datagramQueue       *datagramQueue
-	retransmissionQueue *retransmissionQueue
-	rand                rand.Rand
+	pnManager     packetNumberManager
+	framer        frameSource
+	acks          ackFrameSource
+	datagramQueue *datagramQueue
+	rand          rand.Rand
 
 	numNonAckElicitingAcks int
 	qlogger                qlogwriter.Recorder
@@ -154,7 +157,6 @@ func newPacketPacker(
 	getDestConnID func() protocol.ConnectionID,
 	cryptoStreamManager *cryptoStreamManager,
 	packetNumberManager packetNumberManager,
-	retransmissionQueue *retransmissionQueue,
 	cryptoSetup sealingManager,
 	framer frameSource,
 	acks ackFrameSource,
@@ -170,7 +172,6 @@ func newPacketPacker(
 		getDestConnID:       getDestConnID,
 		srcConnID:           srcConnID,
 		cryptoStreamManager: cryptoStreamManager,
-		retransmissionQueue: retransmissionQueue,
 		datagramQueue:       datagramQueue,
 		perspective:         perspective,
 		framer:              framer,
@@ -540,13 +541,11 @@ func (p *packetPacker) maybeGetCryptoPacket(
 		return nil, payload{length: 0}
 	}
 
-	handler := p.retransmissionQueue.AckHandler(encLevel)
-	hasRetransmission := p.retransmissionQueue.HasData(encLevel)
 	hasCryptoData := p.cryptoStreamManager.HasData(encLevel)
 
-	ack := p.acks.GetAckFrame(encLevel, now, !hasRetransmission && !hasCryptoData)
+	ack := p.acks.GetAckFrame(encLevel, now, !hasCryptoData)
 	var pl payload
-	if !hasCryptoData && !hasRetransmission && ack == nil {
+	if !hasCryptoData && ack == nil {
 		if !addPingIfEmpty {
 			// nothing to send
 			return nil, payload{}
@@ -565,31 +564,15 @@ func (p *packetPacker) maybeGetCryptoPacket(
 		pl.length = ack.Length(v)
 		maxPacketSize -= pl.length
 	}
-	if hasRetransmission {
-		for {
-			frame := p.retransmissionQueue.GetFrame(encLevel, maxPacketSize, v)
-			if frame == nil {
-				break
-			}
-			pl.frames = append(pl.frames, ackhandler.Frame{
-				Frame:   frame,
-				Handler: p.retransmissionQueue.AckHandler(encLevel),
-			})
-			frameLen := frame.Length(v)
-			pl.length += frameLen
-			maxPacketSize -= frameLen
+	for p.cryptoStreamManager.HasData(encLevel) {
+		f, ok := p.cryptoStreamManager.PopCryptoFrame(encLevel, maxPacketSize, v)
+		if !ok {
+			break
 		}
-		return hdr, pl
-	} else {
-		for p.cryptoStreamManager.HasData(encLevel) {
-			cf := p.cryptoStreamManager.PopCryptoFrame(encLevel, maxPacketSize)
-			if cf == nil {
-				break
-			}
-			pl.frames = append(pl.frames, ackhandler.Frame{Frame: cf, Handler: handler})
-			pl.length += cf.Length(v)
-			maxPacketSize -= cf.Length(v)
-		}
+		pl.frames = append(pl.frames, f)
+		frameLen := f.Frame.Length(v)
+		pl.length += frameLen
+		maxPacketSize -= frameLen
 	}
 	return hdr, pl
 }
@@ -658,11 +641,11 @@ func (p *packetPacker) composeNextPacket(
 	}
 
 	hasData := p.framer.HasData()
-	hasRetransmission := p.retransmissionQueue.HasData(protocol.Encryption1RTT)
+	hasCryptoData := p.cryptoStreamManager.HasData(protocol.Encryption1RTT)
 
 	var pl payload
 	if ackAllowed {
-		if ack := p.acks.GetAckFrame(protocol.Encryption1RTT, now, !hasRetransmission && !hasData); ack != nil {
+		if ack := p.acks.GetAckFrame(protocol.Encryption1RTT, now, !hasData && !hasCryptoData); ack != nil {
 			ack.Truncate(maxPayloadSize, v)
 			pl.ack = ack
 			pl.length += ack.Length(v)
@@ -675,18 +658,15 @@ func (p *packetPacker) composeNextPacket(
 		pl.length += lengthAdded
 	}
 
-	if hasRetransmission {
+	// The server sends session tickets in 1-RTT CRYPTO frames.
+	if hasCryptoData {
 		for {
-			remainingLen := maxPayloadSize - pl.length
-			if remainingLen < protocol.MinStreamFrameSize {
+			f, ok := p.cryptoStreamManager.PopCryptoFrame(protocol.Encryption1RTT, maxPayloadSize-pl.length, v)
+			if !ok {
 				break
 			}
-			f := p.retransmissionQueue.GetFrame(protocol.Encryption1RTT, remainingLen, v)
-			if f == nil {
-				break
-			}
-			pl.frames = append(pl.frames, ackhandler.Frame{Frame: f, Handler: p.retransmissionQueue.AckHandler(protocol.Encryption1RTT)})
-			pl.length += f.Length(v)
+			pl.frames = append(pl.frames, f)
+			pl.length += f.Frame.Length(v)
 		}
 	}
 
@@ -753,22 +733,6 @@ func (p *packetPacker) composeNextPacket(
 				copy(pl.frames[i-n+1:i+1], pl.frames[i-n:i])
 				pl.frames[i-n] = f
 			}
-		}
-	}
-
-	// add handlers for the control frames that were added
-	for i := range pl.frames {
-		if pl.frames[i].Handler != nil {
-			continue
-		}
-		switch pl.frames[i].Frame.(type) {
-		case *wire.DatagramFrame:
-			// DATAGRAM frames are never retransmitted.
-		case *wire.PathChallengeFrame, *wire.PathResponseFrame:
-			// PATH_CHALLENGE and PATH_RESPONSE are never retransmitted.
-		default:
-			// we might be packing a 0-RTT packet, but we need to use the 1-RTT ack handler anyway
-			pl.frames[i].Handler = p.retransmissionQueue.AckHandler(protocol.Encryption1RTT)
 		}
 	}
 
@@ -958,15 +922,18 @@ func (p *packetPacker) appendLongHeaderPacket(buffer *udp.PacketBuffer, header *
 	if err != nil {
 		return nil, err
 	}
+	payloadLen := protocol.ByteCount(len(raw)) - payloadOffset
 	raw = p.encryptPacket(raw, sealer, header.PacketNumber, payloadOffset, pnLen)
 	buffer.Data = buffer.Data[:len(buffer.Data)+len(raw)]
 
 	return &longHeaderPacket{
-		header:       header,
-		ack:          pl.ack,
-		frames:       pl.frames,
-		streamFrames: pl.streamFrames,
-		length:       protocol.ByteCount(len(raw)),
+		header:        header,
+		ack:           pl.ack,
+		frames:        pl.frames,
+		streamFrames:  pl.streamFrames,
+		length:        protocol.ByteCount(len(raw)),
+		payloadLen:    payloadLen,
+		PaddingLength: paddingLen,
 	}, nil
 }
 
@@ -1000,6 +967,7 @@ func (p *packetPacker) appendShortHeaderPacket(
 	if err != nil {
 		return shortHeaderPacket{}, err
 	}
+	payloadLen := protocol.ByteCount(len(raw)) - payloadOffset
 	if !isMTUProbePacket {
 		if size := protocol.ByteCount(len(raw) + sealer.Overhead()); size > maxPacketSize {
 			return shortHeaderPacket{}, fmt.Errorf("PacketPacker BUG: packet too large (%d bytes, allowed %d bytes)", size, maxPacketSize)
@@ -1020,6 +988,8 @@ func (p *packetPacker) appendShortHeaderPacket(
 		Ack:                  pl.ack,
 		Length:               protocol.ByteCount(len(raw)),
 		DestConnID:           connID,
+		PayloadLength:        payloadLen,
+		PaddingLength:        paddingLen,
 		IsPathMTUProbePacket: isMTUProbePacket,
 	}, nil
 }

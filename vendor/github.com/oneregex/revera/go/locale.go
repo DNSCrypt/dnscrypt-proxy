@@ -2,7 +2,7 @@ package revera
 
 // This file supplies the LC_CTYPE and ERE-relevant LC_COLLATE operations that the engine needs.
 // It does not read the host locale database.
-// The data comes from CLDR 48.2 and covers all 1,122 CLDR locales plus the POSIX locale.
+// The data comes from CLDR 49 and covers all 929 CLDR locales plus the POSIX locale.
 //
 // The caller hands the data blob to LocaleOpen as a string.
 // A Locale value keeps that string and a parsed section table.

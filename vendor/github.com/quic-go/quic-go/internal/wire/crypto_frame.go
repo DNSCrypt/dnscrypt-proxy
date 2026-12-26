@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"io"
 
 	"github.com/quic-go/quic-go/internal/protocol"
@@ -80,18 +81,9 @@ func (f *CryptoFrame) MaybeSplitOffFrame(maxSize protocol.ByteCount, version pro
 		return nil, true
 	}
 
-	newLen := protocol.ByteCount(len(f.Data)) - n
-
-	new := &CryptoFrame{}
-	new.Offset = f.Offset
-	new.Data = make([]byte, newLen)
-
-	// swap the data slices
-	new.Data, f.Data = f.Data, new.Data
-
-	copy(f.Data, new.Data[n:])
-	new.Data = new.Data[:n]
+	// Copy the split-off data, so that sent frames don't keep the buffer alive.
+	new := &CryptoFrame{Offset: f.Offset, Data: bytes.Clone(f.Data[:n])}
+	f.Data = f.Data[n:]
 	f.Offset += n
-
 	return new, true
 }

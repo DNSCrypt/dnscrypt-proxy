@@ -35,5 +35,5 @@ type SentPacketHandler interface {
 	GetLossDetectionTimeout() monotime.Time
 	OnLossDetectionTimeout(now monotime.Time) error
 
-	MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount)
+	MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount, enableECN bool)
 }

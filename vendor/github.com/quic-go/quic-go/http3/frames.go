@@ -20,6 +20,9 @@ type frame any
 
 var errPriorityUpdateForPush = errors.New("http3: PRIORITY_UPDATE frame for push")
 
+// Errors in the payload of a SETTINGS frame wrap errSettings and close the connection with H3_SETTINGS_ERROR.
+var errSettings = errors.New("http3: SETTINGS error")
+
 // The maximum length of an encoded HTTP/3 frame header is 16:
 // The frame has a type and length field, both QUIC varints (maximum 8 bytes in length)
 const frameHeaderLen = 16
@@ -121,7 +124,14 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 				headerLen: r.NumRead,
 			}, nil
 		case 0x4: // SETTINGS
-			return parseSettingsFrame(p, l, r.NumRead, p.streamID, qlogger)
+			f, err := parseSettingsFrame(p, l, r.NumRead, p.streamID, qlogger)
+			if err != nil {
+				if errors.Is(err, errSettings) {
+					p.closeConn(quic.ApplicationErrorCode(ErrCodeSettingsError), "")
+				}
+				return nil, err
+			}
+			return f, nil
 		case 0x3: // unsupported: CANCEL_PUSH
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
@@ -209,6 +219,12 @@ const (
 	settingDatagram = 0x33
 )
 
+// isReservedSetting reports whether id is an HTTP/2 setting without an HTTP/3 equivalent.
+// These settings must not be sent, and receiving one is a connection error (RFC 9114, Section 7.2.4.1).
+func isReservedSetting(id uint64) bool {
+	return id >= 0x2 && id <= 0x5
+}
+
 type settingsFrame struct {
 	MaxFieldSectionSize int64 // SETTINGS_MAX_FIELD_SECTION_SIZE, -1 if not set
 
@@ -245,30 +261,33 @@ func parseSettingsFrame(r io.Reader, l uint64, headerLen int, streamID quic.Stre
 		switch id {
 		case settingMaxFieldSectionSize:
 			if frame.MaxFieldSectionSize >= 0 {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, fmt.Errorf("%w: duplicate setting: %d", errSettings, id)
 			}
 			frame.MaxFieldSectionSize = int64(val)
 		case settingExtendedConnect:
 			if extendedConnect >= 0 {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, fmt.Errorf("%w: duplicate setting: %d", errSettings, id)
 			}
 			if val != 0 && val != 1 {
-				return nil, fmt.Errorf("invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", val)
+				return nil, fmt.Errorf("%w: invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", errSettings, val)
 			}
 			extendedConnect = int64(val)
 			frame.ExtendedConnect = val == 1
 		case settingDatagram:
 			if datagram >= 0 {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, fmt.Errorf("%w: duplicate setting: %d", errSettings, id)
 			}
 			if val != 0 && val != 1 {
-				return nil, fmt.Errorf("invalid value for SETTINGS_H3_DATAGRAM: %d", val)
+				return nil, fmt.Errorf("%w: invalid value for SETTINGS_H3_DATAGRAM: %d", errSettings, val)
 			}
 			datagram = int64(val)
 			frame.Datagram = val == 1
 		default:
+			if isReservedSetting(id) {
+				return nil, fmt.Errorf("%w: reserved setting: %#x", errSettings, id)
+			}
 			if _, ok := frame.Other[id]; ok {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, fmt.Errorf("%w: duplicate setting: %d", errSettings, id)
 			}
 			if frame.Other == nil {
 				frame.Other = make(map[uint64]uint64)

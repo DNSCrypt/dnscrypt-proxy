@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -104,6 +105,7 @@ var (
 	escapeCarriage  = []byte(`\r`)
 	escapeTab       = []byte(`\t`)
 	escapeUnicode   = []byte(`\u00`)
+	escapeInvalid   = []byte(`\ufffd`)
 )
 
 type context struct {
@@ -148,7 +150,7 @@ func (e *Encoder) WriteToken(t Token) error {
 		data := stringToBytes(t.str)
 		needsEscape := false
 		for _, b := range data {
-			if b == '"' || b == '\\' || b < 0x20 {
+			if b == '"' || b == '\\' || b < 0x20 || b >= utf8.RuneSelf {
 				needsEscape = true
 				break
 			}
@@ -206,6 +208,19 @@ func (e *Encoder) WriteToken(t Token) error {
 						if _, err = e.w.Write([]byte{hexDigits[c>>4], hexDigits[c&0xf]}); err != nil {
 							return err
 						}
+					} else if c >= utf8.RuneSelf {
+						// JSON text must be valid UTF-8 (RFC 8259, Section 8.1),
+						// so invalid bytes are replaced with U+FFFD.
+						r, size := utf8.DecodeRuneInString(t.str[i:])
+						if r == utf8.RuneError && size == 1 {
+							_, err = e.w.Write(escapeInvalid)
+						} else {
+							_, err = e.w.Write(stringToBytes(t.str[i : i+size]))
+						}
+						if err != nil {
+							return err
+						}
+						i += size - 1
 					} else {
 						if _, err = e.w.Write([]byte{c}); err != nil {
 							return err

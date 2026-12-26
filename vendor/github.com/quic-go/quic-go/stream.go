@@ -30,6 +30,7 @@ type streamSender interface {
 	onHasStreamControlFrame(protocol.StreamID, streamControlFrameGetter)
 	updateStreamPriority(protocol.StreamID)
 	recordStreamPriorityUpdated(protocol.StreamID, int8, bool)
+	supportsResetStreamAt() bool
 	// must be called without holding the mutex that is acquired by closeForShutdown
 	onStreamCompleted(protocol.StreamID)
 	// must be called without holding the mutex that is acquired by closeForShutdown
@@ -76,7 +77,6 @@ func newStream(
 	streamID protocol.StreamID,
 	sender streamSender,
 	flowController *streamFlowController,
-	supportsResetStreamAt bool,
 ) *Stream {
 	s := &Stream{sender: sender}
 	senderForSendStream := &uniStreamSender{
@@ -91,7 +91,7 @@ func newStream(
 			sender.onHasStreamControlFrame(streamID, s)
 		},
 	}
-	s.sendStr = newSendStream(ctx, streamID, senderForSendStream, flowController, supportsResetStreamAt)
+	s.sendStr = newSendStream(ctx, streamID, senderForSendStream, flowController)
 	senderForReceiveStream := &uniStreamSender{
 		streamSender: sender,
 		onStreamCompletedImpl: func() {
@@ -220,11 +220,7 @@ func (s *Stream) updateSendWindow(limit protocol.ByteCount) {
 	s.sendStr.updateSendWindow(limit)
 }
 
-func (s *Stream) enableResetStreamAt() {
-	s.sendStr.enableResetStreamAt()
-}
-
-func (s *Stream) popStreamFrame(maxBytes protocol.ByteCount, v protocol.Version) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame, sendState) {
+func (s *Stream) popStreamFrame(maxBytes protocol.ByteCount, v protocol.Version) (ackhandler.StreamFrame, ackhandler.Frame, sendState) {
 	return s.sendStr.popStreamFrame(maxBytes, v)
 }
 

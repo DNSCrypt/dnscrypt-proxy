@@ -1,7 +1,7 @@
 codecov:
   notify:
-    # Notifications are sent by the last job in unit.yml.
-    manual_trigger: true
+    # The number of coverage uploads: one per job of the unit.yml matrix.
+    after_n_builds: 9
 coverage:
   round: nearest
   ignore:

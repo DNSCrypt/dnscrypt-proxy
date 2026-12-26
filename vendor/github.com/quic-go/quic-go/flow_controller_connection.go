@@ -121,6 +121,14 @@ func (c *connectionFlowController) SendWindowSize() protocol.ByteCount {
 	return c.sendWindow - c.bytesSent
 }
 
+// SendWindow returns the flow control limit set by the peer.
+func (c *connectionFlowController) SendWindow() protocol.ByteCount {
+	c.sendMutex.Lock()
+	defer c.sendMutex.Unlock()
+
+	return c.sendWindow
+}
+
 // IsBlocked says if the connection flow control limit is reached.
 func (c *connectionFlowController) IsBlocked() bool {
 	c.sendMutex.Lock()

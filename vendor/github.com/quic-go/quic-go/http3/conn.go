@@ -144,6 +144,7 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, 
 	}
 	b := make([]byte, 0, 64)
 	b = quicvarint.Append(b, streamTypeControlStream)
+	typeLen := len(b)
 	b = settings.Append(b)
 	if c.qlogger != nil {
 		c.qlogger.RecordEvent(qlog.StreamTypeSet{
@@ -165,7 +166,7 @@ func (c *rawConn) openControlStream(settings *settingsFrame) (*quic.SendStream, 
 		}
 		c.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: str.StreamID(),
-			Raw:      qlog.RawInfo{Length: len(b), PayloadLength: qlog.OmitLength},
+			Raw:      qlog.RawInfo{Length: len(b) - typeLen, PayloadLength: qlog.OmitLength},
 			Frame:    qlog.Frame{Frame: sf},
 		})
 	}

@@ -39,6 +39,7 @@ type capSolver struct {
 	failed   bool
 	trees    []ptree
 	kidStore []int32
+	reps     []repFrame // repetitions that wait for a later one, innermost last
 }
 
 // capWorkLimit bounds the polynomial parse search.
@@ -303,8 +304,8 @@ func bestParse(s *capSolver, re *Regexp, d *decoded, ni int32, i int, j int) int
 				best = newTree(s, ptree{n: ni, i: int32(i), j: int32(j)})
 			}
 		} else {
-			win := bestRep(s, re, d, ni, i, j, 0, false)
-			if win.ok {
+			win := bestRep(s, re, d, ni, i, j)
+			if win.found {
 				best = newTree(s, ptree{n: ni, i: int32(i), j: int32(j),
 					kidsOff: int32(win.off), kidsLen: int32(win.length)})
 			}
@@ -378,7 +379,7 @@ func bestConcat(s *capSolver, re *Regexp, d *decoded, ni int32, idx int, i int, 
 	return bestOff, bestLen
 }
 
-// repBest tracks the winning instance list while bestRep scans the split points.
+// repBest is the best instance list found so far, if there is one.
 type repBest struct {
 	off    int
 	length int
@@ -397,22 +398,19 @@ func repTry(s *capSolver, re *Regexp, ni int32, i int, j int, off int, length in
 	}
 }
 
-// repWin is the outcome of one bestRep search.
-// It holds the winning kid window, and ok is false when no instance list exists.
-type repWin struct {
-	off    int
-	length int
-	ok     bool
+// repFrame is an unfinished repetition that tries an instance over [i, m).
+// done counts the instances before it, but not past the minimum when there is no upper bound.
+type repFrame struct {
+	i        int
+	done     int
+	hasEmpty bool
+	m        int
+	hi       int
+	head     int32
+	best     repBest
 }
 
-// bestRep returns the best remaining instance list of repetition ni over [i, j), after done instances.
-// It keeps the section 8.5 rule: a null instance is allowed only while the final count stays at the minimum.
-func bestRep(s *capSolver, re *Regexp, d *decoded, ni int32, i int, j int, done int, hasEmpty bool) repWin {
-	// With no upper bound, done only changes behavior through its comparison with the minimum.
-	// Folding larger values onto the minimum keeps the memoized state space quadratic in the span.
-	if re.nodes[ni].max == infinite && done > re.nodes[ni].min {
-		done = re.nodes[ni].min
-	}
+func repKey(ni int32, i int, j int, done int, hasEmpty bool) memoKey {
 	var key memoKey
 	key.a = ni
 	key.b = int32(i)
@@ -421,22 +419,33 @@ func bestRep(s *capSolver, re *Regexp, d *decoded, ni int32, i int, j int, done 
 	if hasEmpty {
 		key.d |= 1
 	}
-	var win repWin
+	return key
+}
+
+// repKnown fills win and returns true when the search already ran.
+func repKnown(s *capSolver, key memoKey, win *repBest) bool {
 	cached, hit := memoGet(&s.rmemo, key)
 	if hit {
 		win.off = int(cached.x)
 		win.length = int(cached.y)
-		win.ok = cached.z != 0
-		return win
+		win.found = cached.z != 0
 	}
+	return hit
+}
+
+// repStart fills f with a new repetition over [i, j), after done instances.
+func repStart(s *capSolver, re *Regexp, ni int32, i int, j int, done int, hasEmpty bool, f *repFrame) {
 	if !capStep(s) {
-		win.off = -1
-		return win
+		return
 	}
-	var best repBest
+	f.i = i
+	f.done = done
+	f.hasEmpty = hasEmpty
+	f.hi = -1
+	f.best.found = false
 	if i == j && done >= re.nodes[ni].min &&
 		(!hasEmpty || done == re.nodes[ni].min) {
-		repTry(s, re, ni, i, j, 0, 0, &best)
+		repTry(s, re, ni, i, j, 0, 0, &f.best)
 	}
 	canTake := re.nodes[ni].max == infinite || done < re.nodes[ni].max
 	if canTake && !(hasEmpty && done >= re.nodes[ni].min) {
@@ -450,46 +459,82 @@ func bestRep(s *capSolver, re *Regexp, d *decoded, ni int32, i int, j int, done 
 		} else if re.nodes[child].maxL == 0 {
 			tailMax = 0
 		}
-		lo := i + re.nodes[child].minL
+		f.m = i + re.nodes[child].minL
 		if tailMax < lenInf {
-			lo = max(lo, j-tailMax)
+			f.m = max(f.m, j-tailMax)
 		}
-		hi := j - tailMin
+		if f.m == i && done >= re.nodes[ni].min {
+			f.m++ // too late for an empty instance
+		}
+		f.hi = j - tailMin
 		if re.nodes[child].maxL < lenInf {
-			hi = min(hi, i+re.nodes[child].maxL)
+			f.hi = min(f.hi, i+re.nodes[child].maxL)
 		}
-		for m := lo; m <= hi; m++ {
-			if m == i && done >= re.nodes[ni].min {
+	}
+}
+
+// bestRep returns the best instance list of repetition ni over [i, j).
+// It keeps the section 8.5 rule: a null instance is allowed only while the final count stays at the minimum.
+//
+// The repetitions that wait for a later one go in s.reps, not on the call stack.
+// There can be one per character, and a long subject would overflow the stack.
+func bestRep(s *capSolver, re *Regexp, d *decoded, ni int32, i int, j int) repBest {
+	child := re.nodes[ni].ch[0]
+	base := len(s.reps)
+	var f repFrame
+	var win repBest
+	if repKnown(s, repKey(ni, i, j, 0, false), &win) {
+		return win
+	}
+	repStart(s, re, ni, i, j, 0, false, &f)
+	for !s.failed {
+		f.head = -1
+		for f.m <= f.hi && capStep(s) {
+			f.head = bestParse(s, re, d, child, f.i, f.m)
+			if f.head >= 0 {
+				break
+			}
+			f.m++
+		}
+		if s.failed {
+			break
+		}
+		if f.head >= 0 {
+			done := f.done + 1
+			if re.nodes[ni].max == infinite {
+				// Past the minimum, the count no longer matters, and sharing the results keeps their number quadratic.
+				done = min(done, re.nodes[ni].min)
+			}
+			hasEmpty := f.hasEmpty || f.m == f.i
+			if !repKnown(s, repKey(ni, f.m, j, done, hasEmpty), &win) {
+				s.reps = append(s.reps, f)
+				repStart(s, re, ni, f.m, j, done, hasEmpty, &f)
 				continue
 			}
-			if !capStep(s) {
-				win.off = -1
+		} else {
+			win = f.best
+			var val memoVal
+			val.x = int32(win.off)
+			val.y = int32(win.length)
+			if win.found {
+				val.z = 1
+			}
+			memoPut(&s.rmemo, repKey(ni, f.i, j, f.done, f.hasEmpty), val)
+			top := len(s.reps) - 1
+			if top < base {
 				return win
 			}
-			head := bestParse(s, re, d, child, i, m)
-			if head < 0 {
-				continue
-			}
-			tail := bestRep(s, re, d, ni, m, j, done+1, hasEmpty || m == i)
-			if !tail.ok {
-				continue
-			}
-			off := kidPrepend(s, head, tail.off, tail.length)
-			repTry(s, re, ni, i, j, off, tail.length+1, &best)
+			f = s.reps[top]
+			s.reps = s.reps[:top]
 		}
+		if win.found {
+			off := kidPrepend(s, f.head, win.off, win.length)
+			repTry(s, re, ni, f.i, j, off, win.length+1, &f.best)
+		}
+		f.m++
 	}
-	var val memoVal
-	val.x = int32(best.off)
-	val.y = int32(best.length)
-	if best.found {
-		val.z = 1
-	} else {
-		val.x = -1
-	}
-	memoPut(&s.rmemo, key, val)
-	win.off = int(val.x)
-	win.length = int(val.y)
-	win.ok = best.found
+	s.reps = s.reps[:base]
+	win.found = false
 	return win
 }
 

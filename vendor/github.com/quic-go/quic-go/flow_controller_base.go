@@ -27,6 +27,14 @@ type receiveFlowController struct {
 	logger utils.Logger
 }
 
+// ReceiveWindow returns the flow control limit last advertised to the peer.
+func (c *receiveFlowController) ReceiveWindow() protocol.ByteCount {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+
+	return c.receiveWindow
+}
+
 // needs to be called with locked mutex
 func (c *receiveFlowController) addBytesRead(n protocol.ByteCount) {
 	c.bytesRead += n

@@ -299,19 +299,28 @@ func (s *Stream) Write(b []byte) (int, error) {
 	}
 
 	l := len(b) - n
-	s.frameHeader = (&dataFrame{Length: uint64(l)}).Append(s.frameHeader[:0])
+	hdr := (&dataFrame{Length: uint64(l)}).Append(s.frameHeader[:0])
+	m, err := s.writeUnframed(hdr)
+	// if nothing was written, the next Write starts a new DATA frame
+	if err != nil && m == 0 {
+		return n, err
+	}
+	s.frameHeader = hdr[m:]
 	s.bytesUnwrittenInFrame = uint64(l)
 	if s.qlogger != nil {
 		s.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: s.StreamID(),
 			Raw: qlog.RawInfo{
-				Length:        len(s.frameHeader) + l,
+				Length:        len(hdr) + l,
 				PayloadLength: l,
 			},
 			Frame: qlog.Frame{Frame: qlog.DataFrame{}},
 		})
 	}
-	m, err := s.continueDataFrame(b[n:])
+	if err != nil {
+		return n, err
+	}
+	m, err = s.continueDataFrame(b[n:])
 	return n + m, err
 }
 

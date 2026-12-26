@@ -7,7 +7,6 @@ import (
 
 	"github.com/quic-go/quic-go/internal/protocol"
 	"github.com/quic-go/quic-go/internal/qerr"
-	"github.com/quic-go/quic-go/internal/wire"
 )
 
 type incomingStream interface {
@@ -37,8 +36,8 @@ type incomingStreamsMap[T incomingStream] struct {
 
 	requireCreditRelease bool
 
-	newStream        func(protocol.StreamID) T
-	queueMaxStreamID func(*wire.MaxStreamsFrame)
+	newStream       func(protocol.StreamID) T
+	queueMaxStreams func(protocol.StreamType, protocol.StreamNum)
 
 	closeErr error
 }
@@ -48,7 +47,7 @@ func newIncomingStreamsMap[T incomingStream](
 	newStream func(protocol.StreamID) T,
 	maxStreams uint64,
 	requireCreditRelease bool,
-	queueControlFrame func(wire.Frame),
+	queueMaxStreams func(protocol.StreamType, protocol.StreamNum),
 	pers protocol.Perspective,
 ) *incomingStreamsMap[T] {
 	var nextStreamToAccept protocol.StreamID
@@ -72,7 +71,7 @@ func newIncomingStreamsMap[T incomingStream](
 		newStream:            newStream,
 		nextStreamToOpen:     nextStreamToAccept,
 		nextStreamToAccept:   nextStreamToAccept,
-		queueMaxStreamID:     func(f *wire.MaxStreamsFrame) { queueControlFrame(f) },
+		queueMaxStreams:      queueMaxStreams,
 	}
 }
 
@@ -107,6 +106,14 @@ func (m *incomingStreamsMap[T]) AcceptStream(ctx context.Context) (T, error) {
 		m.mutex.Lock()
 	}
 	m.nextStreamToAccept += 4
+	// newStreamChan holds a single notification, so notifications for other opened streams may have been dropped.
+	// Notify the next AcceptStream call that the next stream is ready.
+	if _, ok := m.streams[m.nextStreamToAccept]; ok {
+		select {
+		case m.newStreamChan <- struct{}{}:
+		default:
+		}
+	}
 	// If this stream was completed before being accepted, we might be able to delete it now.
 	m.maybeDeleteStream(id, entry)
 	m.mutex.Unlock()
@@ -115,11 +122,11 @@ func (m *incomingStreamsMap[T]) AcceptStream(ctx context.Context) (T, error) {
 
 func (m *incomingStreamsMap[T]) GetOrOpenStream(id protocol.StreamID) (T, error) {
 	m.mutex.RLock()
-	if id > m.maxStream {
+	if maxStream := m.maxStream; id > maxStream {
 		m.mutex.RUnlock()
 		return *new(T), &qerr.TransportError{
 			ErrorCode:    qerr.StreamLimitError,
-			ErrorMessage: fmt.Sprintf("peer tried to open stream %d (current limit: %d)", id, m.maxStream),
+			ErrorMessage: fmt.Sprintf("peer tried to open stream %d (current limit: %d)", id, maxStream),
 		}
 	}
 	// if the num is smaller than the highest we accepted
@@ -217,10 +224,7 @@ func (m *incomingStreamsMap[T]) maybeDeleteStream(id protocol.StreamID, entry in
 		// never send a value larger than the maximum value for a stream number
 		if maxStream <= protocol.MaxStreamID {
 			m.maxStream = maxStream
-			m.queueMaxStreamID(&wire.MaxStreamsFrame{
-				Type:         m.streamType,
-				MaxStreamNum: m.maxStream.StreamNum(),
-			})
+			m.queueMaxStreams(m.streamType, m.maxStream.StreamNum())
 		}
 	}
 }

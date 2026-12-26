@@ -149,7 +149,7 @@ func (f *SettingsFrame) encode(h *encoderHelper) {
 			h.WriteToken(jsontext.BeginObject)
 			h.WriteToken(jsontext.String("name"))
 			h.WriteToken(jsontext.String("unknown"))
-			h.WriteToken(jsontext.String("name_bytes"))
+			h.WriteToken(jsontext.String("identifier"))
 			h.WriteToken(jsontext.Uint(k))
 			h.WriteToken(jsontext.String("value"))
 			h.WriteToken(jsontext.Uint(v))
@@ -206,7 +206,7 @@ type ReservedFrame struct {
 func (f *ReservedFrame) encode(h *encoderHelper) {
 	h.WriteToken(jsontext.String("frame_type"))
 	h.WriteToken(jsontext.String("reserved"))
-	h.WriteToken(jsontext.String("frame_type_bytes"))
+	h.WriteToken(jsontext.String("frame_type_value"))
 	h.WriteToken(jsontext.Uint(f.Type))
 }
 
@@ -218,6 +218,6 @@ type UnknownFrame struct {
 func (f *UnknownFrame) encode(h *encoderHelper) {
 	h.WriteToken(jsontext.String("frame_type"))
 	h.WriteToken(jsontext.String("unknown"))
-	h.WriteToken(jsontext.String("frame_type_bytes"))
+	h.WriteToken(jsontext.String("frame_type_value"))
 	h.WriteToken(jsontext.Uint(f.Type))
 }
