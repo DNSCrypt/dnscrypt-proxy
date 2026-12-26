@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -701,7 +702,7 @@ func (proxy *Proxy) exchangeWithUDPServer(
 			return nil, err
 		}
 		defer pc.Close()
-		encryptedResponse, _, err := udpExchangeWithRetry(pc, encryptedQuery, serverInfo.Timeout, serverInfo.Name)
+		encryptedResponse, err := udpExchangeWithRetry(pc, encryptedQuery, clientNonce, serverInfo.Timeout, serverInfo.Name)
 		if err != nil {
 			return nil, err
 		}
@@ -712,14 +713,13 @@ func (proxy *Proxy) exchangeWithUDPServer(
 	if err != nil {
 		return nil, err
 	}
-	encryptedResponse, retried, err := udpExchangeWithRetry(pc, encryptedQuery, serverInfo.Timeout, serverInfo.Name)
+	encryptedResponse, err := udpExchangeWithRetry(pc, encryptedQuery, clientNonce, serverInfo.Timeout, serverInfo.Name)
 	if err != nil {
 		proxy.udpConnPool.Discard(pc)
 		return nil, err
 	}
 	decrypted, err := proxy.Decrypt(serverInfo, sharedKey, encryptedResponse, clientNonce, queryEpoch)
-	// After a retry, a late reply to the first query may still arrive on this socket.
-	if err != nil || retried {
+	if err != nil {
 		proxy.udpConnPool.Discard(pc)
 		return decrypted, err
 	}
@@ -727,29 +727,34 @@ func (proxy *Proxy) exchangeWithUDPServer(
 	return decrypted, nil
 }
 
-func udpExchangeWithRetry(pc net.Conn, query []byte, timeout time.Duration, serverName string) (response []byte, retried bool, err error) {
+func udpExchangeWithRetry(pc net.Conn, query []byte, clientNonce []byte, timeout time.Duration, serverName string) (response []byte, err error) {
 	attemptTimeout := timeout / 2
 	if attemptTimeout <= 0 {
 		attemptTimeout = timeout
 	}
+	responsePrefix := slices.Concat(ServerMagic[:], clientNonce)
 	buf := make([]byte, MaxDNSPacketSize)
 	for attempt := range 2 {
-		retried = attempt > 0
-		if retried {
+		if attempt > 0 {
 			dlog.Debugf("[%v] Retry on timeout", serverName)
 		}
 		if err = pc.SetDeadline(time.Now().Add(attemptTimeout)); err != nil {
-			return nil, retried, err
+			return nil, err
 		}
 		if _, err = pc.Write(query); err != nil {
-			return nil, retried, err
+			return nil, err
 		}
-		var n int
-		if n, err = pc.Read(buf); err == nil {
-			return buf[:n], retried, nil
+		for {
+			var n int
+			if n, err = pc.Read(buf); err != nil {
+				break
+			}
+			if bytes.HasPrefix(buf[:n], responsePrefix) {
+				return buf[:n], nil
+			}
 		}
 	}
-	return nil, retried, err
+	return nil, err
 }
 
 func (proxy *Proxy) exchangeWithTCPServer(
