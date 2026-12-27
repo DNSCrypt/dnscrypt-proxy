@@ -78,6 +78,7 @@ type PluginsState struct {
 	questionMsg                      *dns.Msg
 	xTransport                       *XTransport
 	sessionData                      map[string]any
+	pref64                           []*net.IPNet
 	action                           PluginsAction
 	timeout                          time.Duration
 	returnCode                       PluginsReturnCode
@@ -269,6 +270,7 @@ func NewPluginsState(
 		maxUnencryptedUDPSafePayloadSize: MaxDNSUDPSafePacketSize,
 		sessionData:                      make(map[string]any),
 		xTransport:                       proxy.xTransport,
+		pref64:                           proxy.pref64,
 	}
 }
 

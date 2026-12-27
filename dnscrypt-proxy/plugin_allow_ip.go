@@ -147,17 +147,7 @@ func (plugin *PluginAllowedIP) Eval(pluginsState *PluginsState, msg *dns.Msg) er
 	plugin.rwLock.RLock()
 	defer plugin.rwLock.RUnlock()
 
-	for _, answer := range answers {
-		header := answer.Header()
-		rrtype := dns.RRToType(answer)
-		if header.Class != dns.ClassINET || (rrtype != dns.TypeA && rrtype != dns.TypeAAAA) {
-			continue
-		}
-		if rrtype == dns.TypeA {
-			ipStr = answer.(*dns.A).A.Addr.String()
-		} else if rrtype == dns.TypeAAAA {
-			ipStr = answer.(*dns.AAAA).AAAA.Addr.Unmap().String() // IPv4-mapped IPv6 addresses are converted to IPv4
-		}
+	for _, ipStr = range answerIPs(answers, pluginsState.pref64) {
 		if _, found := plugin.allowedIPs[ipStr]; found {
 			allowed, reason = true, ipStr
 			break

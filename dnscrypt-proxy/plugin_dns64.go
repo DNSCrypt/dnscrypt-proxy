@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,6 +19,11 @@ const rfc7050WKN = "ipv4only.arpa."
 var (
 	rfc7050WKA1 = net.IPv4(192, 0, 0, 170)
 	rfc7050WKA2 = net.IPv4(192, 0, 0, 171)
+
+	standardNAT64Prefixes = []*net.IPNet{
+		{IP: net.ParseIP("64:ff9b::"), Mask: net.CIDRMask(96, 128)},
+		{IP: net.ParseIP("64:ff9b:1::"), Mask: net.CIDRMask(96, 128)},
+	}
 )
 
 type PluginDNS64 struct {
@@ -68,6 +74,7 @@ func (plugin *PluginDNS64) Init(proxy *Proxy) error {
 	} else {
 		return nil
 	}
+	proxy.pref64 = plugin.pref64
 	dlog.Notice("DNS64 map enabled")
 
 	return nil
@@ -202,6 +209,37 @@ func translateToIPv6(ipv4 net.IP, prefix *net.IPNet) net.IP {
 		ipv6[ipShift+i] = ipv4[i]
 	}
 	return ipv6
+}
+
+// NAT64 addresses also give the IPv4 address they lead to, so that they can't be used to get around IPv4 rules.
+func answerIPs(answers []dns.RR, prefixes []*net.IPNet) []string {
+	prefixes = slices.Concat(standardNAT64Prefixes, prefixes)
+	ips := make([]string, 0, len(answers))
+	for _, answer := range answers {
+		if answer.Header().Class != dns.ClassINET {
+			continue
+		}
+		switch rr := answer.(type) {
+		case *dns.A:
+			ips = append(ips, rr.A.Addr.String())
+		case *dns.AAAA:
+			ips = append(ips, rr.AAAA.Addr.Unmap().String())
+			ipv6 := net.IP(rr.AAAA.Addr.AsSlice())
+			for _, prefix := range prefixes {
+				if !prefix.Contains(ipv6) {
+					continue
+				}
+				ones, _ := prefix.Mask.Size()
+				ipv4 := ipv6[ones/8:]
+				if ones <= 64 {
+					// Byte 8 is never part of the IPv4 address.
+					ipv4 = slices.Concat(ipv6[ones/8:8], ipv6[9:])
+				}
+				ips = append(ips, ipv4[:net.IPv4len].String())
+			}
+		}
+	}
+	return ips
 }
 
 func (plugin *PluginDNS64) fetchPref64(resolver string) error {

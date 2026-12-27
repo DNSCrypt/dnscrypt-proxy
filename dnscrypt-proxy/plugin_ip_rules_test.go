@@ -30,6 +30,9 @@ func TestIPRulesAddressMatching(t *testing.T) {
 		{"IPv6 exact", "2001:db8::1", "AAAA 2001:db8::1", "2001:db8::1", true},
 		{"IPv6 wildcard", "2001:db8:*", "AAAA 2001:db8::1", "2001:db8::1", true},
 		{"IPv6 CIDR", "2001:db8::/32", "AAAA 2001:db8::1", "2001:db8::1", true},
+		{"NAT64 well-known prefix", "192.0.2.0/24", "AAAA 64:ff9b::192.0.2.33", "192.0.2.33", true},
+		{"NAT64 local-use prefix", "192.0.2.*", "AAAA 64:ff9b:1::192.0.2.33", "192.0.2.33", true},
+		{"NAT64 configured prefix", "192.0.2.33", "AAAA 2001:db8:122:c000:2:2100::", "192.0.2.33", true},
 		{"mapped nonmatch", "192.0.2.1", "AAAA ::ffff:192.0.2.2", "", false},
 		{"mapped wildcard boundary", "192.0.2.*", "AAAA ::ffff:192.0.20.1", "", false},
 		{"IPv6 nonmatch", "2001:db8::1", "AAAA 2001:db8::2", "", false},
@@ -46,7 +49,7 @@ func TestIPRulesAddressMatching(t *testing.T) {
 					if err := os.WriteFile(rulesFile, []byte(tt.rule+"\n"), 0o600); err != nil {
 						t.Fatal(err)
 					}
-					proxy := &Proxy{allowedIPFile: rulesFile, blockIPFile: rulesFile}
+					proxy := &Proxy{allowedIPFile: rulesFile, blockIPFile: rulesFile, pref64: []*net.IPNet{{IP: net.ParseIP("2001:db8:122::"), Mask: net.CIDRMask(48, 128)}}}
 					var log bytes.Buffer
 					var plugin Plugin
 					if allow {

@@ -28,6 +28,7 @@ type Proxy struct {
 	registeredServers        []RegisteredServer
 	dns64Resolvers           []string
 	dns64Prefixes            []string
+	pref64                   []*net.IPNet
 	serversBlockingFragments []string
 	ednsClientSubnets        []*net.IPNet
 	queryLogIgnoredQtypes    []string
